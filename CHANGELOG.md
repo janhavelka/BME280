@@ -15,7 +15,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   keeps the old global defines.
 - Unified author, copyright and contact metadata: THYMOS Solution s.r.o., Jan Havelka, info@thymos.cz.
 
-
 ## [2.2.0] - 2026-09-12
 
 ### Added
@@ -426,7 +425,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 This is the direct public successor to `v1.5.0`. It is the single release entry
 for all changes accumulated since `v1.5.0`.
 
+**Migration Notes**
+
+- Users upgrading from `v1.5.0` must check `temperatureValid`,
+  `pressureValid`, and `humidityValid` before using measurement fields.
+  Skipped or invalid channels leave numeric fields at zero.
+- `Measurement`, `RawSample`, `CompensatedSample`, and `SettingsSnapshot` have
+  changed public layout since `v1.5.0`; rebuild dependent firmware and avoid
+  assuming binary compatibility across versions.
+- `BME280::BME280` instances are intentionally non-copyable and non-movable.
+  Keep a single owned instance and pass references or pointers.
+- Use typed setters for normal configuration. `writeRegister()` and
+  `writeRegisters()` are diagnostic raw access; writes to reset/control/config
+  registers mark dirty state and require `recover()`, `begin()`, or a
+  successful `softReset()` to resync.
+- After successful `recover()` or any `softReset()` attempt, request a fresh
+  measurement before using cached sample data.
+- Named Bosch skipped-sentinel constants describe skipped raw channels; callers
+  should use the validity flags rather than treating all-zero numeric outputs as
+  valid readings.
+- PlatformIO Arduino builds do not imply local pure ESP-IDF `idf.py` validation.
+  Record exact `idf.py` command results before claiming local pure ESP-IDF
+  builds.
+
 ### Added
+
 - Formal pre-HIL evidence reporting for the default runner sequence, captured
   command arguments, firmware/library/git/worktree metadata, and operator
   sign-off fields.
@@ -464,6 +487,7 @@ for all changes accumulated since `v1.5.0`.
   sentinels, and pressure denominator guarding.
 
 ### Changed
+
 - Default HIL guidance now records forced-mode sleep-return evidence with
   post-`force` `reg 0xF4`, `status`, and `read` commands before any
   normal-mode sequence.
@@ -521,35 +545,15 @@ for all changes accumulated since `v1.5.0`.
   hardware-evidence policy, and updated wording for the merged hardening work.
 
 ### Removed
+
 - Removed the stale ESP-IDF Arduino compatibility shim and documentation that
   described compiling Arduino CLI source into IDF examples.
 - Removed superseded industry-readiness intermediate reports after their useful
   content was folded into the hardening summary, README, changelog, HIL
   runbook, and hardware matrix.
 
-### Migration Notes
-- Users upgrading from `v1.5.0` must check `temperatureValid`,
-  `pressureValid`, and `humidityValid` before using measurement fields.
-  Skipped or invalid channels leave numeric fields at zero.
-- `Measurement`, `RawSample`, `CompensatedSample`, and `SettingsSnapshot` have
-  changed public layout since `v1.5.0`; rebuild dependent firmware and avoid
-  assuming binary compatibility across versions.
-- `BME280::BME280` instances are intentionally non-copyable and non-movable.
-  Keep a single owned instance and pass references or pointers.
-- Use typed setters for normal configuration. `writeRegister()` and
-  `writeRegisters()` are diagnostic raw access; writes to reset/control/config
-  registers mark dirty state and require `recover()`, `begin()`, or a
-  successful `softReset()` to resync.
-- After successful `recover()` or any `softReset()` attempt, request a fresh
-  measurement before using cached sample data.
-- Named Bosch skipped-sentinel constants describe skipped raw channels; callers
-  should use the validity flags rather than treating all-zero numeric outputs as
-  valid readings.
-- PlatformIO Arduino builds do not imply local pure ESP-IDF `idf.py` validation.
-  Record exact `idf.py` command results before claiming local pure ESP-IDF
-  builds.
+**Validation Boundary**
 
-### Validation Boundary
 - Software checks, metadata synchronization, package validation, and HIL
   contract checks were run for this release. No physical BME280 HIL,
   environmental accuracy validation, bench fault validation, or long-soak
@@ -598,33 +602,36 @@ for all changes accumulated since `v1.5.0`.
 
 ## [1.3.0] - 2026-04-03
 
+Includes earlier development work that had no separate published release.
+
 ### Added
+
 - Granular I2C transport error codes: `I2C_NACK_ADDR`, `I2C_NACK_DATA`, `I2C_TIMEOUT`, and `I2C_BUS`.
 - Native tests covering the `millis()` fallback and example transport error mapping.
 
-### Changed
-- `examples/common/I2cTransport.h` now uses `TwoWire*` from `Config::i2cUser` and treats per-call `timeoutMs` as advisory.
-- README quick start, transport notes, and documentation section now match the example adapter and shipped datasheet/register notes.
+**Earlier development work**
 
-### Fixed
-- `BME280::_nowMs()` now falls back to `millis()` when `Config::nowMs` is not injected, matching the documented behavior.
-
-### Earlier development work
-
-Includes earlier development work that had no separate published release.
-
-#### Added
 - `inProgress()` convenience method on `Status` struct.
 - `CommandHandler.h` example helper for serial command parsing (`cmd::readLine`, `cmd::match`, `cmd::parseInt`).
 - `HealthDiag.h` example helper with verbose health diagnostics, color-coded output, snapshots, diffs, and `HealthMonitor` class for continuous monitoring.
 
-#### Changed
+### Changed
+
+- `examples/common/I2cTransport.h` now uses `TwoWire*` from `Config::i2cUser` and treats per-call `timeoutMs` as advisory.
+- README quick start, transport notes, and documentation section now match the example adapter and shipped datasheet/register notes.
+
+**Earlier development work**
+
 - `I2cScanner.h` upgraded: advanced table-format scan, bus recovery via `recoverBus()`, timeout support, yield() calls, common address hints, `LOG_SERIAL` macro usage.
 - `I2cTransport.h` upgraded: `TwoWire*` via user pointer (no global Wire), null pointer checks, 128-byte buffer validation, detailed per-error-code mapping, `ARDUINO_ARCH_ESP32` guards.
 - `BusDiag.h` updated to use `i2c_scanner::scan(Wire)` and include `<Wire.h>`.
 - `Log.h`: added `LOGV` runtime-verbose macro, ESP32-S3 USB CDC delay in `log_begin()`, fixed include path.
 - `BoardConfig.h`: fixed include path for `I2cTransport.h`.
 - `main.cpp` example updated to use `bus_diag::scan()`, set `cfg.i2cUser = &Wire`, corrected include paths.
+
+### Fixed
+
+- `BME280::_nowMs()` now falls back to `millis()` when `Config::nowMs` is not injected, matching the documented behavior.
 
 ## [1.2.1] - 2026-03-01
 
@@ -675,7 +682,10 @@ Includes earlier development work that had no separate published release.
 
 ## [1.0.0] - 2026-01-20
 
+Includes earlier development work that had no separate published release.
+
 ### Added
+
 - **First stable release**
 - Complete BME280 driver with Bosch compensation formulas (32-bit/64-bit)
 - Injected I2C transport architecture (no Wire dependency in library)
@@ -694,11 +704,8 @@ Includes earlier development work that had no separate published release.
 - Comprehensive Doxygen documentation in public headers
 - MIT License
 
-### Earlier development work
+**Earlier development work**
 
-Includes earlier development work that had no separate published release.
-
-#### Added
 - Initial development version
 - Production BME280 driver with injected I2C transport
 - Health monitoring and tracked transport wrappers
