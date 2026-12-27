@@ -21,7 +21,6 @@
 struct StressStats {
   bool active = false;
   uint32_t startMs = 0;
-  uint32_t endMs = 0;
   uint32_t successBefore = 0;
   uint32_t failBefore = 0;
   int target = 0;
@@ -691,28 +690,12 @@ void printStandbySettings() {
 }
 
 void resetStressStats(int target) {
+  stressStats = StressStats{};
   stressStats.active = true;
   stressStats.startMs = millis();
-  stressStats.endMs = 0;
   stressStats.successBefore = device.totalSuccess();
   stressStats.failBefore = device.totalFailures();
   stressStats.target = target;
-  stressStats.attempts = 0;
-  stressStats.success = 0;
-  stressStats.errors = 0;
-  stressStats.hasFailure = false;
-  stressStats.hasSample = false;
-  stressStats.minTemp = std::numeric_limits<float>::max();
-  stressStats.maxTemp = std::numeric_limits<float>::lowest();
-  stressStats.minPressure = std::numeric_limits<float>::max();
-  stressStats.maxPressure = std::numeric_limits<float>::lowest();
-  stressStats.minHumidity = std::numeric_limits<float>::max();
-  stressStats.maxHumidity = std::numeric_limits<float>::lowest();
-  stressStats.sumTemp = 0.0;
-  stressStats.sumPressure = 0.0;
-  stressStats.sumHumidity = 0.0;
-  stressStats.firstError = BME280::Status::Ok();
-  stressStats.lastError = BME280::Status::Ok();
 }
 
 void noteStressError(const BME280::Status& st) {
@@ -782,10 +765,9 @@ BME280::Status ensureForcedMeasurementMode() {
 
 void finishStressStats() {
   stressStats.active = false;
-  stressStats.endMs = millis();
+  const uint32_t durationMs = millis() - stressStats.startMs;
   const uint32_t successDelta = device.totalSuccess() - stressStats.successBefore;
   const uint32_t failDelta = device.totalFailures() - stressStats.failBefore;
-  const uint32_t durationMs = stressStats.endMs - stressStats.startMs;
   const float successPct =
       (stressStats.attempts > 0)
           ? (100.0f * static_cast<float>(stressStats.success) /

@@ -509,21 +509,9 @@ void BME280::_resetRuntime(bool preserveHistory) {
       : Status::Ok();
   _configGeneration = priorConfigGeneration;
 
-  _measurementRequested = false;
-  _measurementReady = false;
-  _lastMeasurementStatus = Status::Ok();
+  _invalidateSampleCache();
   _conversionState = ConversionState::IDLE;
-  _hasSample = false;
-  _measurementStartMs = 0;
-  _measurementDeadlineMs = 0;
-  _measurementStatusPolls = 0;
-  _sampleTimestampMs = 0;
   _sampleSequence = priorSampleSequence;
-  _sampleConfigGeneration = 0;
-  _sampleGenerationStale = false;
-  _tFine = 0;
-  _rawSample = RawSample{};
-  _compSample = CompensatedSample{};
 
   _digT1 = 0;
   _digT2 = 0;
@@ -779,7 +767,6 @@ Status BME280::recover() {
       _calibrationState = CalibrationState::INVALID;
       _humidityCalibrationValid = false;
       _markHardwareConfigDirty(mismatch);
-      _cancelMeasurementTrackingForStateChange();
       return mismatch;
     }
 
@@ -813,7 +800,6 @@ Status BME280::recover() {
       _markHardwareConfigDirty(failure);
       return failure;
     }
-    const bool calibrationChanged = calibrationEvidenceChanged;
 
     // Re-apply configuration: after a power glitch or external reset the
     // device registers revert to defaults and calibration registers may have
@@ -821,7 +807,7 @@ Status BME280::recover() {
     st = _writeSettingsAfterQuiesceSynchronously(
         sensorSettings(), SettingsWritePlan::FULL);
     if (!st.ok()) {
-      if (calibrationChanged) {
+      if (calibrationEvidenceChanged) {
         _calibrationState = CalibrationState::INVALID;
         _humidityCalibrationValid = false;
         _cancelMeasurementTrackingForStateChange();
@@ -998,6 +984,7 @@ Status BME280::_startJob(JobKind kind, JobPhase phase) {
     return admission;
   }
 
+  _clearJob();
   ++_nextJobId;
   if (_nextJobId == 0) {
     ++_nextJobId;
@@ -1009,24 +996,7 @@ Status BME280::_startJob(JobKind kind, JobPhase phase) {
   _jobState = JobState::RUNNING;
   _jobPhase = phase;
   _jobStatus = Status::Error(Err::IN_PROGRESS);
-  _jobTerminalResultPending = false;
-  _jobDeadlineMs = 0;
-  _jobDeadlineActive = false;
-  _jobNvmPolls = 0;
-  _jobWaitPolls = 0;
-  _jobHardwareConfigTouched = false;
-  _jobResetMayHaveReached = false;
-  _jobForcedTriggerMayHaveReached = false;
-  _jobSettingsStaged = false;
-  _jobPriorSettings = SensorSettings{};
-  _jobCalibration = Calibration{};
-  _jobHumidityCalibrationValid = false;
-  _jobCalibrationChanged = false;
-  _jobDeviceIdentityMismatch = false;
-  _jobRawSample = RawSample{};
-  _jobCompSample = CompensatedSample{};
-  _jobTFine = 0;
-  return Status::Error(Err::IN_PROGRESS);
+  return _jobStatus;
 }
 
 JobPollResult BME280::_idleJobResult() const {
@@ -1391,12 +1361,6 @@ JobPollResult BME280::pollJob(uint32_t nowMs, uint8_t maxInstructions) {
       }
 
       case JobPhase::INIT_NVM_START:
-        _jobDeadlineMs = nowMs + _config.nvmReadyTimeoutMs;
-        _jobDeadlineActive = true;
-        _jobNvmPolls = 0;
-        _jobPhase = JobPhase::NVM_POLL;
-        break;
-
       case JobPhase::RESYNC_NVM_START:
         _jobDeadlineMs = nowMs + _config.nvmReadyTimeoutMs;
         _jobDeadlineActive = true;
@@ -1898,8 +1862,7 @@ Status BME280::requestMeasurement() {
       return st;
     }
     if (measuring) {
-      // A conversion can still be running after config writes in forced mode.
-      // Track completion instead of forcing the caller to re-issue the request.
+      // Track the conversion already in progress without issuing a new trigger.
       const uint32_t nowMs = _nowMs();
       _startMeasurementTracking(nowMs);
       _conversionState = ConversionState::IN_PROGRESS;
@@ -2040,13 +2003,7 @@ Status BME280::invalidateDeviceState() {
   _calibrationState = CalibrationState::INVALID;
   _humidityCalibrationValid = false;
   _markHardwareConfigDirty(invalid);
-  _measurementRequested = false;
-  _measurementReady = false;
   _conversionState = ConversionState::UNKNOWN_AFTER_TRIGGER_ERROR;
-  _measurementStartMs = 0;
-  _measurementDeadlineMs = 0;
-  _measurementStatusPolls = 0;
-  _lastMeasurementStatus = invalid;
   return Status::Ok();
 }
 
@@ -2261,71 +2218,28 @@ Status BME280::softReset() {
 }
 
 Status BME280::readChipId(uint8_t& id) {
-  const Status admission = _hardwareOperationAdmission();
-  if (!admission.ok()) {
-    return admission;
-  }
-  if (!_initialized) {
-    return Status::Error(Err::NOT_INITIALIZED);
-  }
   return readRegister(cmd::REG_CHIP_ID, id);
 }
 
 Status BME280::readStatus(uint8_t& status) {
-  const Status admission = _hardwareOperationAdmission();
-  if (!admission.ok()) {
-    return admission;
-  }
-  if (!_initialized) {
-    return Status::Error(Err::NOT_INITIALIZED);
-  }
   return readRegister(cmd::REG_STATUS, status);
 }
 
 Status BME280::readCtrlHum(uint8_t& value) {
-  const Status admission = _hardwareOperationAdmission();
-  if (!admission.ok()) {
-    return admission;
-  }
-  if (!_initialized) {
-    return Status::Error(Err::NOT_INITIALIZED);
-  }
   return readRegister(cmd::REG_CTRL_HUM, value);
 }
 
 Status BME280::readCtrlMeas(uint8_t& value) {
-  const Status admission = _hardwareOperationAdmission();
-  if (!admission.ok()) {
-    return admission;
-  }
-  if (!_initialized) {
-    return Status::Error(Err::NOT_INITIALIZED);
-  }
   return readRegister(cmd::REG_CTRL_MEAS, value);
 }
 
 Status BME280::readConfig(uint8_t& value) {
-  const Status admission = _hardwareOperationAdmission();
-  if (!admission.ok()) {
-    return admission;
-  }
-  if (!_initialized) {
-    return Status::Error(Err::NOT_INITIALIZED);
-  }
   return readRegister(cmd::REG_CONFIG, value);
 }
 
 Status BME280::isMeasuring(bool& measuring) {
-  const Status admission = _hardwareOperationAdmission();
-  if (!admission.ok()) {
-    return admission;
-  }
-  if (!_initialized) {
-    return Status::Error(Err::NOT_INITIALIZED);
-  }
-
   uint8_t status = 0;
-  Status st = readRegister(cmd::REG_STATUS, status);
+  const Status st = readRegister(cmd::REG_STATUS, status);
   if (!st.ok()) {
     return st;
   }
@@ -2378,10 +2292,7 @@ Status BME280::_i2cWriteRaw(const uint8_t* buf, size_t len) {
 
 Status BME280::_i2cWriteReadTracked(const uint8_t* txBuf, size_t txLen,
                                     uint8_t* rxBuf, size_t rxLen) {
-  if (txBuf == nullptr || txLen == 0 || (rxLen > 0 && rxBuf == nullptr)) {
-    return Status::Error(Err::INVALID_PARAM);
-  }
-  Status st = _i2cWriteReadRaw(txBuf, txLen, rxBuf, rxLen);
+  const Status st = _i2cWriteReadRaw(txBuf, txLen, rxBuf, rxLen);
   if (st.code == Err::INVALID_CONFIG || st.code == Err::INVALID_PARAM) {
     return st;
   }
@@ -2389,10 +2300,7 @@ Status BME280::_i2cWriteReadTracked(const uint8_t* txBuf, size_t txLen,
 }
 
 Status BME280::_i2cWriteTracked(const uint8_t* buf, size_t len) {
-  if (buf == nullptr || len == 0) {
-    return Status::Error(Err::INVALID_PARAM);
-  }
-  Status st = _i2cWriteRaw(buf, len);
+  const Status st = _i2cWriteRaw(buf, len);
   if (st.code == Err::INVALID_CONFIG || st.code == Err::INVALID_PARAM) {
     return st;
   }
@@ -2462,24 +2370,10 @@ Status BME280::writeRegisters(uint8_t startReg, const uint8_t* buf, size_t len) 
 }
 
 Status BME280::readRegister(uint8_t reg, uint8_t& value) {
-  const Status admission = _hardwareOperationAdmission();
-  if (!admission.ok()) {
-    return admission;
-  }
-  if (!_initialized) {
-    return Status::Error(Err::NOT_INITIALIZED);
-  }
-  return readRegs(reg, &value, 1);
+  return readRegisters(reg, &value, 1);
 }
 
 Status BME280::writeRegister(uint8_t reg, uint8_t value) {
-  const Status admission = _hardwareOperationAdmission();
-  if (!admission.ok()) {
-    return admission;
-  }
-  if (!_initialized) {
-    return Status::Error(Err::NOT_INITIALIZED);
-  }
   return writeRegisters(reg, &value, 1);
 }
 
@@ -3180,12 +3074,7 @@ void BME280::_cancelMeasurementTrackingForStateChange() {
   if (_conversionState == ConversionState::IN_PROGRESS) {
     _conversionState = ConversionState::UNKNOWN_AFTER_TRIGGER_ERROR;
   }
-  _measurementRequested = false;
-  _measurementReady = false;
-  _measurementStartMs = 0;
-  _measurementDeadlineMs = 0;
-  _measurementStatusPolls = 0;
-  _lastMeasurementStatus = Status::Error(Err::RESYNC_REQUIRED);
+  _finishMeasurementRequest(Status::Error(Err::RESYNC_REQUIRED));
 }
 
 uint32_t BME280::_measurementReadinessIntervalMs() const {
@@ -3211,13 +3100,8 @@ void BME280::_finishMeasurementRequest(const Status& status) {
 }
 
 void BME280::_invalidateSampleCache() {
-  _measurementRequested = false;
-  _measurementReady = false;
-  _lastMeasurementStatus = Status::Ok();
+  _finishMeasurementRequest(Status::Ok());
   _hasSample = false;
-  _measurementStartMs = 0;
-  _measurementDeadlineMs = 0;
-  _measurementStatusPolls = 0;
   _sampleTimestampMs = 0;
   _sampleConfigGeneration = 0;
   _sampleGenerationStale = false;

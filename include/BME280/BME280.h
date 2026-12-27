@@ -43,7 +43,7 @@ enum class JobKind : uint8_t {
   NONE,                ///< No staged job is active
   INIT,                ///< Initialization job started by startInitJob()
   FORCED_MEASUREMENT,  ///< Forced conversion job started by startForcedMeasurementJob()
-  APPLY_CONFIG,        ///< Config apply job started by startApplyConfigJob()
+  APPLY_CONFIG,        ///< Apply started by startApplyConfigJob() or startApplySettingsJob()
   RESYNC,              ///< Non-reset resynchronization started by startResyncJob()
   RECOVERY = RESYNC,   ///< Compatibility name for RESYNC
   SOFT_RESET           ///< Explicit reset and resynchronization job
@@ -67,7 +67,7 @@ constexpr const char* toString(JobKind value) {
 /// State of the staged job runner.
 enum class JobState : uint8_t {
   IDLE,     ///< No staged job is active
-  RUNNING,  ///< Job can make more progress when instruction budget is available
+  RUNNING,  ///< Job can make more progress when callback budget is available
   WAITING,  ///< Job is waiting for time or chip status before more progress
   DONE,     ///< Job completed successfully
   FAILED,   ///< Job stopped on error; inspect status
@@ -169,7 +169,7 @@ enum class JobPhase : uint8_t {
   NVM_POLL,                ///< Bounded NVM-copy readiness polling
   CALIB_TP,                ///< Temperature/pressure calibration burst read
   CALIB_H,                 ///< Humidity calibration burst read
-  VALIDATE_CALIBRATION,    ///< Local-only calibration validation and commit
+  VALIDATE_CALIBRATION,    ///< Validate candidate coefficients before settings apply
   APPLY_WAIT_IDLE,         ///< Legacy pre-wait phase retained for numeric compatibility
   APPLY_CTRL_MEAS_SLEEP,   ///< Request sleep before changing configuration
   APPLY_WAIT_AFTER_SLEEP,  ///< Verify measuring is clear and mode is SLEEP
@@ -380,7 +380,7 @@ struct SampleEnvelope {
 
 /// Snapshot of driver configuration and runtime state without I2C access.
 struct SettingsSnapshot {
-  bool initialized = false;                   ///< True after begin() succeeds
+  bool initialized = false;                   ///< True after synchronous or staged initialization succeeds
   DriverState state = DriverState::UNINIT;    ///< Current driver state
   uint8_t i2cAddress = 0x76;                  ///< Active 7-bit I2C address
   uint32_t i2cTimeoutMs = 0;                  ///< Active I2C timeout
@@ -515,8 +515,9 @@ public:
   /// @return true only while the current initialization session is valid
   bool isInitialized() const { return _initialized; }
 
-  /// Get the cached configuration snapshot currently owned by the driver
-  /// @return Const reference to the active driver configuration copy
+  /// Get the driver's cached configuration. Copy it before passing it to
+  /// begin() or startInitJob(), which clear this storage before validation.
+  /// @return Const reference to the driver's current configuration
   const Config& getConfig() const { return _config; }
 
   /// Return the compact cached sensor settings without accessing I2C.
@@ -534,8 +535,8 @@ public:
   /// Like begin(), this clears prior local runtime state before validating the
   /// new configuration. Admission failure caused by an active operation or a
   /// pending retained cancellation result preserves the current session.
-  /// Successful completion starts a new health session and clears dirty config
-  /// state after the cached configuration has been applied.
+  /// Admission resets the health counters. Successful completion commits
+  /// calibration and clears dirty config state after settings verification.
   /// @param config Configuration including transport callbacks
   /// @return IN_PROGRESS when accepted. INVALID_CONFIG for a rejected
   ///         configuration; when the measurement settings are the cause,
@@ -626,7 +627,7 @@ public:
   Status jobStatus() const { return _jobStatus; }
 
   /// Identity of the active or last terminal staged job.
-  /// @return Nonzero accepted job identity, or zero before any accepted job.
+  /// @return Nonzero job identity, or zero when no active or terminal job exists.
   uint32_t jobId() const { return _jobId; }
 
   /// Current staged job phase.
@@ -640,8 +641,7 @@ public:
   /// Check if device is present on the bus (raw I2C, no health tracking).
   /// Address NACK maps to DEVICE_NOT_FOUND; other transport errors and chip-ID
   /// mismatch are preserved. Does not clear OFFLINE.
-  /// Requires a successful begin() so the transport callbacks and address are
-  /// configured.
+  /// Requires successful synchronous or staged initialization.
   /// @return Status::Ok() if device responds with chip ID 0x60, error otherwise
   Status probe();
   
@@ -670,11 +670,13 @@ public:
             !_hardwareConfigDirtyError.ok());
   }
 
-  /// First error that made hardware config state uncertain, retained until a
-  /// complete successful resync clears it. This is a transport error, a
-  /// BUSY/DEVICE_MEASURING status when measuring persisted after the sleep
-  /// request, or a RESYNC_REQUIRED carrying the packed register/expected/actual
-  /// detail when settings or sleep-mode readback did not match.
+  /// First error that made hardware config uncertain, retained until a
+  /// successful resync. A staged wait may report provisional BUSY until
+  /// the job succeeds, fails or is cancelled.
+  /// A settings or sleep-mode readback mismatch reports RESYNC_REQUIRED with
+  /// packed register/expected/actual detail. A successful diagnostic write to
+  /// a control, configuration or reset register records INVALID_CONFIG with
+  /// the starting register address.
   /// @return Root-cause status for hardwareConfigDirty(), or Status::Ok()
   Status hardwareConfigDirtyError() const { return _hardwareConfigDirtyError; }
 
@@ -702,10 +704,10 @@ public:
   // =========================================================================
   
   /// Get the observational driver-health classification.
-  /// This is derived from consecutive tracked I2C failures only. It does not
-  /// probe device reachability and does not imply synchronized configuration
-  /// or valid calibration; use configSyncState() and calibrationState() for
-  /// those. OFFLINE is diagnostic and does not block owner-directed operations.
+  /// After initialization, consecutiveFailures() counts both transfer and
+  /// device-state failures. Check configSyncState() and calibrationState()
+  /// separately for measurement readiness. OFFLINE is diagnostic and does
+  /// not block owner-directed operations.
   /// @return Current health/lifecycle state
   DriverState state() const { return _driverState; }
 
@@ -737,8 +739,8 @@ public:
   /// @return true when lastOkMs() came from a real monotonic time source.
   bool lastOkTimeValid() const { return _lastOkTimeValid; }
   
-  /// Timestamp of last failed I2C operation
-  /// @return Last failed tracked I2C timestamp in milliseconds, or 0
+  /// Timestamp of the latest tracked transport or device-state failure.
+  /// @return Time of lastError() in milliseconds, or 0 when unavailable
   uint32_t lastErrorMs() const { return _lastErrorMs; }
 
   /// True when lastErrorMs() was captured from a real injected/explicit timebase.
@@ -759,14 +761,14 @@ public:
   
   /// Total transport and device-resynchronization failures recorded in the
   /// current health session.
-  /// Saturates at UINT32_MAX and is reset by begin(); it does not wrap.
-  /// @return Tracked failure count since the most recent begin()
+  /// Saturates at UINT32_MAX. Admitted begin() and startInitJob() reset it.
+  /// @return Tracked failure count for this session
   uint32_t totalFailures() const { return _totalFailures; }
   
   /// Total successful tracked transport callbacks in the current health
   /// session.
-  /// Saturates at UINT32_MAX and is reset by begin(); it does not wrap.
-  /// @return Tracked success count since the most recent begin()
+  /// Saturates at UINT32_MAX. Admitted begin() and startInitJob() reset it.
+  /// @return Tracked success count for this session
   uint32_t totalSuccess() const { return _totalSuccess; }
   
   // =========================================================================
@@ -838,35 +840,40 @@ public:
   /// Numeric fields remain zero for skipped/invalid channels; check the
   /// matching validity flag before using a channel.
   /// @param[out] out Last cached compensated measurement as floats.
-  /// @return Status::Ok() only for a fresh unread sample, otherwise
-  ///         MEASUREMENT_NOT_READY.
+  /// @return Status::Ok() for a fresh unread sample, NOT_INITIALIZED without
+  ///         an active session, or MEASUREMENT_NOT_READY otherwise.
   Status getMeasurement(Measurement& out);
 
   /// Get raw ADC values.
-  /// Validity follows configured oversampling: each flag is true exactly when
-  /// the matching Config oversampling is not Oversampling::SKIP. The Bosch
+  /// Validity follows the oversampling settings at capture time. The Bosch
   /// skipped-output encoding is never used as a validity test, because it
   /// remains a legitimate ADC result for an enabled channel.
+  /// A stale sample remains readable. Check sampleFreshness() before use.
   /// @param[out] out Last cached raw ADC sample
-  /// @return Status::Ok() on success, MEASUREMENT_NOT_READY until a sample has been captured
+  /// @return Status::Ok() for a cached sample, NOT_INITIALIZED without an
+  ///         active session, or MEASUREMENT_NOT_READY if the cache is empty
   Status getRawSample(RawSample& out) const;
 
   /// Get fixed-point compensated values.
   /// Numeric fields remain zero for skipped/invalid channels; check the
   /// matching validity flag before using a channel.
+  /// A stale sample remains readable. Check sampleFreshness() before use.
   /// @param[out] out Last cached fixed-point compensated sample
-  /// @return Status::Ok() on success, MEASUREMENT_NOT_READY until a sample has been captured
+  /// @return Status::Ok() for a cached sample, NOT_INITIALIZED without an
+  ///         active session, or MEASUREMENT_NOT_READY if the cache is empty
   Status getCompensatedSample(CompensatedSample& out) const;
 
   /// Get the atomically committed sample and its provenance.
+  /// A stale sample remains readable. Check sampleFreshness() before use.
   /// @param[out] out Last committed sample envelope
-  /// @return Status::Ok() on success, MEASUREMENT_NOT_READY before capture
+  /// @return Status::Ok() for a cached sample, NOT_INITIALIZED without an
+  ///         active session, or MEASUREMENT_NOT_READY if the cache is empty
   Status getSampleEnvelope(SampleEnvelope& out) const;
 
   /// Get cached calibration coefficients.
   /// @param[out] out Cached coefficients read by the most recent successful
   ///             synchronous or staged initialization, resynchronization, or reset
-  /// @return Status::Ok() on success, NOT_INITIALIZED before begin(), or
+  /// @return Status::Ok() on success, NOT_INITIALIZED without a session, or
   ///         RESYNC_REQUIRED after device-state invalidation
   Status getCalibration(Calibration& out) const;
 
@@ -891,8 +898,8 @@ public:
   /// Set operating mode (SLEEP, FORCED, NORMAL).
   /// FORCED leaves the sensor asleep until requestMeasurement() or a staged
   /// forced job triggers a conversion. A successful mode change invalidates the
-  /// cached sample. Writes only ctrl_meas (0xF4) after the sleep/idle
-  /// sequence, so it does not reset the BME280 IIR filter history.
+  /// cached sample. Only ctrl_meas (0xF4) is written, so the BME280 IIR
+  /// filter history is preserved.
   /// A post-write readback mismatch returns RESYNC_REQUIRED with the packed
   /// register/expected/actual detail and is recorded as a health failure.
   /// @param mode New operating mode
@@ -901,7 +908,7 @@ public:
 
   /// Get current mode
   /// @param[out] out Cached mode
-  /// @return Status::Ok() on success, NOT_INITIALIZED before begin()
+  /// @return Status::Ok() on success, NOT_INITIALIZED without a session
   Status getMode(Mode& out) const;
 
   /// Set oversampling for temperature.
@@ -927,9 +934,9 @@ public:
 
   /// Set oversampling for humidity.
   /// Temperature must be enabled when humidity is enabled. The hardware
-  /// sequence writes ctrl_hum first, then ctrl_meas to latch the humidity
-  /// setting. A successful change invalidates the cached sample. It does not
-  /// write config, so the BME280 IIR filter history is preserved.
+  /// sequence requests sleep, then writes ctrl_hum and ctrl_meas to latch
+  /// the humidity setting. A successful change invalidates the cached sample.
+  /// The config register is untouched, preserving BME280 IIR filter history.
   /// A post-write readback mismatch returns RESYNC_REQUIRED with the packed
   /// register/expected/actual detail and is recorded as a health failure.
   /// @param osrs New humidity oversampling
@@ -963,27 +970,27 @@ public:
 
   /// Get oversampling for temperature
   /// @param[out] out Cached temperature oversampling
-  /// @return Status::Ok() on success, NOT_INITIALIZED before begin()
+  /// @return Status::Ok() on success, NOT_INITIALIZED without a session
   Status getOversamplingT(Oversampling& out) const;
 
   /// Get oversampling for pressure
   /// @param[out] out Cached pressure oversampling
-  /// @return Status::Ok() on success, NOT_INITIALIZED before begin()
+  /// @return Status::Ok() on success, NOT_INITIALIZED without a session
   Status getOversamplingP(Oversampling& out) const;
 
   /// Get oversampling for humidity
   /// @param[out] out Cached humidity oversampling
-  /// @return Status::Ok() on success, NOT_INITIALIZED before begin()
+  /// @return Status::Ok() on success, NOT_INITIALIZED without a session
   Status getOversamplingH(Oversampling& out) const;
 
   /// Get IIR filter coefficient
   /// @param[out] out Cached IIR filter coefficient
-  /// @return Status::Ok() on success, NOT_INITIALIZED before begin()
+  /// @return Status::Ok() on success, NOT_INITIALIZED without a session
   Status getFilter(Filter& out) const;
 
   /// Get standby time
   /// @param[out] out Cached standby interval enum
-  /// @return Status::Ok() on success, NOT_INITIALIZED before begin()
+  /// @return Status::Ok() on success, NOT_INITIALIZED without a session
   Status getStandby(Standby& out) const;
 
   /// Soft reset device. Writes 0xB6 to 0xE0, checks status.im_update once,
@@ -1034,7 +1041,7 @@ public:
   /// @param startReg First register address to read
   /// @param[out] buf Destination buffer; must not be null
   /// @param len Number of bytes to read; must be nonzero
-  /// @return Status::Ok() on success, NOT_INITIALIZED before begin(),
+  /// @return Status::Ok() on success, NOT_INITIALIZED without a session,
   ///         INVALID_PARAM for null/zero buffers, admission BUSY as described
   ///         by the class contract, or the original tracked transport status.
   Status readRegisters(uint8_t startReg, uint8_t* buf, size_t len);
@@ -1047,7 +1054,7 @@ public:
   /// @param len Number of register values to write; must be 1..16 and must not
   ///            wrap beyond register 0xFF. The transport callback receives
   ///            exactly `2 * len` bytes (at most 32 bytes).
-  /// @return Status::Ok() on success, NOT_INITIALIZED before begin(),
+  /// @return Status::Ok() on success, NOT_INITIALIZED without a session,
   ///         INVALID_PARAM for null/zero/oversized writes, admission BUSY as
   ///         described by the class contract, or the original tracked
   ///         transport status.
@@ -1062,7 +1069,7 @@ public:
   /// Read a single register through tracked I2C.
   /// @param reg Register address to read
   /// @param[out] value Register value
-  /// @return Status::Ok() on success, NOT_INITIALIZED before begin(), admission
+  /// @return Status::Ok() on success, NOT_INITIALIZED without a session, admission
   ///         BUSY as described by the class contract, or the original transport
   ///         status.
   Status readRegister(uint8_t reg, uint8_t& value);
@@ -1070,7 +1077,7 @@ public:
   /// Write a single register through tracked I2C.
   /// @param reg Register address to write
   /// @param value Value to write
-  /// @return Status::Ok() on success, NOT_INITIALIZED before begin(), admission
+  /// @return Status::Ok() on success, NOT_INITIALIZED without a session, admission
   ///         BUSY as described by the class contract, or the original transport
   ///         status.
   /// @note Diagnostic writes to ctrl_hum (0xF2), ctrl_meas (0xF4), config
@@ -1154,7 +1161,7 @@ private:
   /// Called ONLY from tracked transport wrappers
   Status _updateHealth(const Status& st);
 
-  /// Record non-transport semantic failures that make recovery unsuccessful.
+  /// Record device-state failures detected after a successful transfer.
   Status _recordFailure(const Status& st);
   void _markHardwareConfigDirty(const Status& st);
   void _clearHardwareConfigDirty();

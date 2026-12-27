@@ -9,7 +9,7 @@ namespace BME280 {
 /// Error codes for all BME280 operations
 enum class Err : uint8_t {
   OK = 0,                    ///< Operation successful
-  NOT_INITIALIZED,           ///< begin() not called
+  NOT_INITIALIZED,           ///< No successfully initialized session is active
   INVALID_CONFIG,            ///< Invalid configuration parameter
   I2C_ERROR,                 ///< I2C communication failure
   TIMEOUT,                   ///< Operation timed out
@@ -39,7 +39,7 @@ enum class Err : uint8_t {
                              ///< Other producers leave detail zero.
   CANCELLED,                 ///< Staged job cancelled by its owner
   DEADLINE_EXPIRED,          ///< Staged job cancelled because its owner deadline expired
-  I2C_SHORT_TRANSFER         ///< Transport reported OK with incomplete byte counts
+  I2C_SHORT_TRANSFER         ///< Transport reported OK with unexpected byte counts
 };
 
 /// Return the library-owned canonical string for an error code.
@@ -76,9 +76,10 @@ constexpr const char* toString(Err err) {
 struct Status {
   Err code = Err::OK;          ///< Repository-standard error code.
   int32_t detail = 0;        ///< Code-dependent detail. BUSY carries a BusyReason.
-                             ///< INVALID_PARAM from validateSettings() and
-                             ///< INVALID_CONFIG from begin() carry a
-                             ///< SettingsValidationReason. CHIP_ID_MISMATCH carries
+                             ///< Settings validation failures carry a
+                             ///< SettingsValidationReason, including when
+                             ///< begin() or startInitJob() maps INVALID_PARAM
+                             ///< to INVALID_CONFIG. CHIP_ID_MISMATCH carries
                              ///< the observed chip-ID byte. RESYNC_REQUIRED from
                              ///< settings or sleep-mode readback carries the packed triple
                              ///< documented on Err::RESYNC_REQUIRED. Transport

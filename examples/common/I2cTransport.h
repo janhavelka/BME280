@@ -204,13 +204,13 @@ inline BME280::TransportResult wireWriteRead(uint8_t addr, const uint8_t* tx,
 }
 
 /**
- * @brief Initialize Wire with default pins and frequency.
+ * @brief Initialize Wire on the supplied pins. On ESP32, clear the bus first.
  *
  * @param sda SDA pin number
  * @param scl SCL pin number
  * @param freq I2C clock frequency in Hz (default 400kHz)
- * @param timeoutMs I2C timeout in milliseconds (default 50ms)
- * @return false if Wire.begin() or Wire.setClock() fails; true after timeout setup
+ * @param timeoutMs Wire timeout and ESP32 bus-clear deadline in milliseconds (default 50ms)
+ * @return false if bus clear, Wire.begin() or clock setup fails.
  */
 inline bool initWire(int sda, int scl, uint32_t freq = 400000, uint16_t timeoutMs = 50) {
 #if defined(ARDUINO_ARCH_ESP32)
@@ -253,9 +253,6 @@ inline bool initWire(int sda, int scl, uint32_t freq = 400000, uint16_t timeoutM
   delayMicroseconds(5);
   if (digitalRead(sda) == LOW || digitalRead(scl) == LOW) return false;
 
-#endif
-
-#if defined(ARDUINO_ARCH_ESP32)
   // Set the desired clock during initialization. Arduino-ESP32 3.3.11's
   // separate setClock() reports failure before any device handle exists.
   if (!Wire.begin(sda, scl, freq)) {

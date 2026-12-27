@@ -2,13 +2,7 @@
 /// @brief Minimal Arduino include stub for native transport-adapter tests.
 #pragma once
 
-#include <cstddef>
 #include <cstdint>
-#include <cstring>
-
-inline uint32_t gMillisValue = 0;
-inline void setMillis(uint32_t value) { gMillisValue = value; }
-inline uint32_t millis() { return gMillisValue; }
 
 // Native model of wired-AND GPIO levels during example startup bus clear.
 inline uint32_t gMicrosValue = 0;
@@ -40,7 +34,6 @@ inline int digitalRead(int pin) {
   if (value.lowReadsRemaining > 0) { --value.lowReadsRemaining; return LOW; }
   return value.level;
 }
-
 
 inline uint32_t micros() { return gMicrosValue; }
 inline void delay(uint32_t ms) { gMicrosValue += ms * 1000U; }

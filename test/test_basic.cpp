@@ -2,6 +2,7 @@
 /// @brief Native contract tests for BME280 lifecycle and health behavior.
 
 #include <unity.h>
+#include <cstring>
 #include <type_traits>
 
 #include "Arduino.h"
@@ -34,7 +35,6 @@ struct FakeBus {
   bool calibrationReadWhileImUpdate = false;
   bool calibrationReadWhileNormal = false;
   bool completePendingNormalBeforeIgnoredSleep = false;
-  uint32_t softResetImUpdateReads = 0;
   uint32_t softResetCount = 0;
   bool settingsReadbackOverrideEnabled = false;
   uint8_t settingsReadbackOverrideReg = cmd::REG_CTRL_HUM;
@@ -50,7 +50,6 @@ struct FakeBus {
   TransportResult writeError =
       TransportResult::Error(TransportErr::OTHER, -2);
   uint8_t lastWriteReg = 0;
-  uint8_t lastWriteValue = 0;
   uint8_t writeRegLog[64] = {};
   uint8_t writeValueLog[64] = {};
   uint8_t writeLogLen = 0;
@@ -162,11 +161,9 @@ TransportResult fakeWrite(uint8_t addr, const uint8_t* data, size_t len,
       bus->reg[cmd::REG_CTRL_HUM] = 0x00;
       bus->reg[cmd::REG_CTRL_MEAS] = 0x00;
       bus->reg[cmd::REG_CONFIG] = 0x00;
-      bus->imUpdateStatusReadsRemaining += bus->softResetImUpdateReads;
       bus->softResetCount++;
     }
     bus->lastWriteReg = reg;
-    bus->lastWriteValue = value;
     if (bus->writeLogLen < sizeof(bus->writeRegLog)) {
       bus->writeRegLog[bus->writeLogLen] = reg;
       bus->writeValueLog[bus->writeLogLen] = value;
@@ -779,7 +776,6 @@ void test_example_bus_clear_releases_lines_and_bounds_stuck_clock() {
 }
 
 void setUp() {
-  setMillis(0);
   Wire._clearBeginResult();
   Wire._clearClockResult();
   Wire._clearEndTransmissionResult();
@@ -2741,7 +2737,6 @@ void test_missing_now_ms_fallback_is_framework_neutral() {
   cfg.timeUser = nullptr;
   TEST_ASSERT_TRUE(dev.begin(cfg).ok());
 
-  setMillis(4321);
   Status st = dev.recover();
   TEST_ASSERT_TRUE(st.ok());
   TEST_ASSERT_EQUAL_UINT32(0u, dev.lastOkMs());
@@ -2766,7 +2761,6 @@ void test_begin_without_now_ms_uses_framework_neutral_fallback() {
 
   Status st = dev.begin(cfg);
   TEST_ASSERT_TRUE(st.ok());
-  setMillis(4242u);
   st = dev.setMode(Mode::NORMAL);
   TEST_ASSERT_TRUE(st.ok());
   TEST_ASSERT_EQUAL_UINT32(0u, dev.lastOkMs());
