@@ -27,6 +27,7 @@ struct FakeBus {
   uint32_t readCalls = 0;
   uint32_t statusReadCalls = 0;
   uint32_t statusReadNowAdvanceMs = 0;
+  uint32_t forcedTriggerDelayMs = 0;
   uint32_t measuringStatusReadsRemaining = 0;
   uint32_t measuringOnStatusReadCall = 0;
   uint32_t imUpdateStatusReadsRemaining = 0;
@@ -134,6 +135,10 @@ TransportResult fakeWrite(uint8_t addr, const uint8_t* data, size_t len,
   for (size_t i = 0; i < len; i += 2U) {
     const uint8_t reg = data[i];
     const uint8_t value = data[i + 1U];
+    if (reg == cmd::REG_CTRL_MEAS &&
+        (value & cmd::MASK_CTRL_MEAS_MODE) == static_cast<uint8_t>(Mode::FORCED)) {
+      bus->nowMs += bus->forcedTriggerDelayMs;
+    }
     if (reg == cmd::REG_CTRL_MEAS &&
         (value & cmd::MASK_CTRL_MEAS_MODE) == 0 &&
         bus->completePendingNormalBeforeIgnoredSleep) {
@@ -5059,6 +5064,112 @@ void test_normal_mode_request_waits_for_fresh_cycle() {
   TEST_ASSERT_GREATER_THAN_UINT32(readsAfterRequest, bus.readCalls);
 }
 
+Config shortStandbyConfig(FakeBus& bus) {
+  Config cfg = makeConfig(bus);
+  cfg.mode = Mode::NORMAL;
+  cfg.osrsT = Oversampling::X16;
+  cfg.osrsP = Oversampling::SKIP;
+  cfg.osrsH = Oversampling::SKIP;
+  cfg.standby = Standby::MS_0_5;
+  return cfg;
+}
+
+void setNormalCycleAt(FakeBus& bus, uint32_t elapsedMs) {
+  // Half-ms units: convert for 76, then stand by for one.
+  const uint32_t halfMs = 2u * elapsedMs;
+  const int32_t completed = static_cast<int32_t>((halfMs + 1u) / 77u);
+  bus.reg[cmd::REG_STATUS] = halfMs % 77u < 76u ? cmd::MASK_STATUS_MEASURING : 0;
+  setRawSample(bus, 0x80000, 519888 + completed, 0x8000);
+}
+
+void test_normal_mode_reads_completed_sample_during_next_conversion() {
+  struct Case {
+    uint32_t start;
+    uint32_t captureMs;
+  };
+  const Case cases[] = {{1000u, 81u}, {0xFFFFFFF0u, 104u}};
+  for (const Case& c : cases) {
+    FakeBus bus;
+    bus.nowMs = c.start;
+    setBoschSyntheticCalibration(bus);
+    BME280::BME280 dev;
+    TEST_ASSERT_TRUE(dev.begin(shortStandbyConfig(bus)).ok());
+    TEST_ASSERT_EQUAL_UINT32(40u, dev.estimateMeasurementTimeMs());
+    const uint32_t calls = totalBusCalls(bus);
+    const uint32_t statusReads = bus.statusReadCalls;
+    const uint32_t writes = bus.writeCalls;
+    TEST_ASSERT_TRUE(dev.requestMeasurement().inProgress());
+    for (uint32_t ms = 0; ms <= 80; ++ms) {
+      setNormalCycleAt(bus, ms);
+      dev.tick(c.start + ms);
+    }
+    TEST_ASSERT_EQUAL_UINT32(calls, totalBusCalls(bus));
+    TEST_ASSERT_FALSE(dev.measurementReady());
+
+    // The second result is available from 76.5 ms, the third is not due until 115.
+    setNormalCycleAt(bus, c.captureMs);
+    TEST_ASSERT_EQUAL_HEX8(cmd::MASK_STATUS_MEASURING, bus.reg[cmd::REG_STATUS]);
+    const uint32_t now = c.start + c.captureMs;
+    dev.tick(now);
+    TEST_ASSERT_TRUE(dev.lastMeasurementStatus().ok());
+    TEST_ASSERT_EQUAL_UINT32(calls + 1u, totalBusCalls(bus));
+    TEST_ASSERT_EQUAL_UINT32(writes, bus.writeCalls);
+    TEST_ASSERT_EQUAL_UINT32(statusReads, bus.statusReadCalls);
+    TEST_ASSERT_EQUAL_HEX8(cmd::REG_DATA_START, bus.lastReadReg);
+    TEST_ASSERT_EQUAL_UINT32(8u, bus.lastReadLen);
+    TEST_ASSERT_TRUE(dev.lastOkTimeValid());
+    TEST_ASSERT_EQUAL_UINT32(now, dev.lastOkMs());
+    SampleEnvelope sample{};
+    TEST_ASSERT_TRUE(dev.getSampleEnvelope(sample).ok());
+    TEST_ASSERT_EQUAL_INT32(519890, sample.rawSample.adcT);
+    TEST_ASSERT_EQUAL_UINT32(1u, sample.sampleSequence);
+    TEST_ASSERT_EQUAL_UINT32(now, sample.timestampMs);
+    TEST_ASSERT_TRUE(dev.sampleFreshness() == SampleFreshness::FRESH);
+    Measurement measurement{};
+    TEST_ASSERT_TRUE(dev.getMeasurement(measurement).ok());
+    TEST_ASSERT_TRUE(measurement.temperatureValid);
+    TEST_ASSERT_FALSE(measurement.pressureValid);
+    TEST_ASSERT_FALSE(measurement.humidityValid);
+    TEST_ASSERT_TRUE(dev.getMeasurement(measurement).is(Err::MEASUREMENT_NOT_READY));
+    dev.tick(now + 1u);
+    TEST_ASSERT_EQUAL_UINT32(calls + 1u, totalBusCalls(bus));
+  }
+}
+
+void test_normal_mode_burst_error_preserves_sample_and_ends_request() {
+  FakeBus bus;
+  setBoschSyntheticCalibration(bus);
+  BME280::BME280 dev;
+  TEST_ASSERT_TRUE(dev.begin(shortStandbyConfig(bus)).ok());
+  TEST_ASSERT_TRUE(dev.requestMeasurement().inProgress());
+  setNormalCycleAt(bus, 81);
+  dev.tick(bus.nowMs + 81u);
+  SampleEnvelope before{};
+  TEST_ASSERT_TRUE(dev.getSampleEnvelope(before).ok());
+
+  bus.nowMs += 154u;  // Four cycles after the first request.
+  TEST_ASSERT_TRUE(dev.requestMeasurement().inProgress());
+  setNormalCycleAt(bus, 154u + 81u);
+  bus.failReadReg = cmd::REG_DATA_START;
+  bus.failReadRegRemaining = 1;
+  bus.readError = TransportResult::Error(TransportErr::NACK_DATA, -184);
+  const uint32_t calls = totalBusCalls(bus);
+  const uint32_t now = bus.nowMs + 81u;
+  dev.tick(now);
+  TEST_ASSERT_TRUE(dev.lastMeasurementStatus().is(Err::I2C_NACK_DATA));
+  TEST_ASSERT_EQUAL_INT32(-184, dev.lastMeasurementStatus().detail);
+  TEST_ASSERT_TRUE(dev.lastErrorTimeValid());
+  TEST_ASSERT_EQUAL_UINT32(now, dev.lastErrorMs());
+  SettingsSnapshot snapshot{};
+  TEST_ASSERT_TRUE(dev.getSettings(snapshot).ok());
+  TEST_ASSERT_FALSE(snapshot.measurementRequested);
+  TEST_ASSERT_FALSE(snapshot.measurementReady);
+  TEST_ASSERT_TRUE(snapshot.sampleFreshness == SampleFreshness::STALE_AFTER_ERROR);
+  assertSampleEnvelopeEqual(before, snapshot.sample);
+  dev.tick(now + 100u);
+  TEST_ASSERT_EQUAL_UINT32(calls + 1u, totalBusCalls(bus));
+}
+
 void test_normal_freshness_budget_covers_every_standby_tolerance() {
   // Bosch specifies standby time accuracy as max +/-25%, so the private
   // freshness budget must reserve the worst-case standby for every setting.
@@ -5644,6 +5755,212 @@ void test_skipped_sentinels_are_explicit_validity_flags() {
   TEST_ASSERT_FALSE(measurement.humidityValid);
 }
 
+void triggerAndArmForcedJob(BME280::BME280& dev, FakeBus& bus) {
+  JobPollResult result = pollWithBudget(dev, bus, 1);
+  TEST_ASSERT_TRUE(result.phase == JobPhase::FORCE_WAIT_TIME);
+  TEST_ASSERT_FALSE(result.phaseDeadlineActive);
+  TEST_ASSERT_EQUAL_UINT32(0u, result.phaseDeadlineMs);
+  result = pollWithBudget(dev, bus, 0);
+  TEST_ASSERT_TRUE(result.phaseDeadlineActive);
+  TEST_ASSERT_EQUAL_UINT32(bus.nowMs + dev.estimateMeasurementTimeMs(),
+                           result.phaseDeadlineMs);
+}
+
+Config delayedTriggerConfig(FakeBus& bus) {
+  Config cfg = makeConfig(bus);
+  cfg.i2cTimeoutMs = 50;
+  cfg.osrsT = Oversampling::X16;
+  cfg.osrsP = Oversampling::X16;
+  cfg.osrsH = Oversampling::SKIP;
+  bus.forcedTriggerDelayMs = 40;
+  return cfg;
+}
+
+void test_forced_job_allows_full_conversion_after_delayed_trigger() {
+  struct Case {
+    uint32_t start;
+    bool useHook;
+  };
+  const Case cases[] = {
+      {1000u, true}, {1000u, false},
+      {0u - 117u, true},  // Active wait deadline wraps to zero.
+      {0u - 40u, false},  // The arming poll itself occurs at zero.
+  };
+  for (const Case& c : cases) {
+    FakeBus bus;
+    bus.nowMs = c.start;
+    setBoschSyntheticCalibration(bus);
+    BME280::BME280 dev;
+    Config cfg = delayedTriggerConfig(bus);
+    if (!c.useHook) {
+      cfg.nowMs = nullptr;
+    }
+    TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+    TEST_ASSERT_EQUAL_UINT32(77u, dev.estimateMeasurementTimeMs());
+    const uint32_t calls = totalBusCalls(bus);
+    TEST_ASSERT_TRUE(dev.startForcedMeasurementJob().inProgress());
+    const uint32_t id = dev.jobId();
+    JobPollResult result = pollWithBudget(dev, bus, 1);
+    TEST_ASSERT_EQUAL_UINT32(c.start + 40u, bus.nowMs);
+    TEST_ASSERT_EQUAL_UINT32(50u, bus.lastWriteTimeoutMs);
+    TEST_ASSERT_EQUAL_UINT8(1u, result.callbacksUsed);
+    TEST_ASSERT_EQUAL_HEX8(cmd::REG_CTRL_MEAS, bus.lastWriteReg);
+    TEST_ASSERT_TRUE(result.phase == JobPhase::FORCE_WAIT_TIME);
+    TEST_ASSERT_TRUE(result.state == JobState::WAITING);
+    TEST_ASSERT_TRUE(result.status.inProgress());
+    TEST_ASSERT_FALSE(result.phaseDeadlineActive);
+    TEST_ASSERT_EQUAL_UINT32(0u, result.phaseDeadlineMs);
+    TEST_ASSERT_TRUE(dev.lastOkTimeValid());
+    TEST_ASSERT_EQUAL_UINT32(c.start, dev.lastOkMs());
+
+    SettingsSnapshot snap{};
+    TEST_ASSERT_TRUE(dev.getSettings(snap).ok());
+    TEST_ASSERT_TRUE(snap.measurementRequested);
+    TEST_ASSERT_FALSE(snap.measurementReady);
+    TEST_ASSERT_TRUE(snap.conversionState == ConversionState::IN_PROGRESS);
+    TEST_ASSERT_EQUAL_UINT32(c.start, snap.measurementStartMs);
+    assertBusyReason(dev.requestMeasurement(), BusyReason::STAGED_JOB_ACTIVE);
+    dev.tick(bus.nowMs);
+
+    // Poll offsets from write completion. The simulated sensor needs 75 ms.
+    const uint32_t trigger = bus.nowMs;
+    const uint32_t offsets[] = {0, 37, 57, 75, 76};
+    for (uint32_t elapsed : offsets) {
+      bus.nowMs = trigger + elapsed;
+      bus.reg[cmd::REG_STATUS] = elapsed < 75 ? cmd::MASK_STATUS_MEASURING : 0;
+      if (elapsed == 75) {
+        setRawSample(bus, 415148, 519888, 0x8000);
+      }
+      result = pollWithBudget(dev, bus, elapsed == 0 ? 0 : 1);
+      TEST_ASSERT_TRUE(result.status.inProgress());
+      TEST_ASSERT_TRUE(result.state == JobState::WAITING);
+      TEST_ASSERT_TRUE(result.phaseDeadlineActive);
+      TEST_ASSERT_EQUAL_UINT32(trigger + 77u, result.phaseDeadlineMs);
+      TEST_ASSERT_EQUAL_UINT8(0u, result.callbacksUsed);
+    }
+    TEST_ASSERT_TRUE(dev.getSettings(snap).ok());
+    TEST_ASSERT_EQUAL_UINT32(c.start, snap.measurementStartMs);
+    TEST_ASSERT_EQUAL_UINT32(calls + 1u, totalBusCalls(bus));
+
+    bus.nowMs = trigger + 77u;
+    result = pollWithBudget(dev, bus, 1);
+    TEST_ASSERT_TRUE(result.phase == JobPhase::FORCE_READ_DATA);
+    TEST_ASSERT_EQUAL_HEX8(cmd::REG_STATUS, bus.lastReadReg);
+    TEST_ASSERT_FALSE(dev.hasSample());
+    result = pollWithBudget(dev, bus, 1);
+    TEST_ASSERT_EQUAL_UINT32(id, result.jobId);
+    TEST_ASSERT_TRUE(result.state == JobState::DONE);
+    TEST_ASSERT_TRUE(result.status.ok());
+    TEST_ASSERT_EQUAL_HEX8(cmd::REG_DATA_START, bus.lastReadReg);
+    TEST_ASSERT_EQUAL_UINT32(8u, bus.lastReadLen);
+    TEST_ASSERT_EQUAL_UINT32(calls + 3u, totalBusCalls(bus));
+    TEST_ASSERT_EQUAL_UINT32(1u, dev.sampleSequence());
+    TEST_ASSERT_EQUAL_UINT32(bus.nowMs, dev.sampleTimestampMs());
+    TEST_ASSERT_EQUAL_UINT32(bus.nowMs, dev.lastOkMs());
+    TEST_ASSERT_TRUE(dev.measurementReady());
+  }
+}
+
+void test_forced_job_delayed_trigger_grace_is_fixed_even_with_late_polls() {
+  struct Case {
+    uint32_t armMs;
+    uint32_t firstStatusMs;
+    bool measuring;
+  };
+  const Case cases[] = {
+      {1040, 1136, true},  // Busy with one ms left, then timeout at 1137.
+      {1040, 1138, true},  // No earlier status poll to establish grace.
+      {1070, 1170, false}, // Delayed arm, clear on first poll after grace.
+  };
+  for (const Case& c : cases) {
+    FakeBus bus;
+    setBoschSyntheticCalibration(bus);
+    setRawSample(bus, 415148, 519888, 0x8000);
+    BME280::BME280 dev;
+    TEST_ASSERT_TRUE(dev.begin(delayedTriggerConfig(bus)).ok());
+    TEST_ASSERT_TRUE(dev.startForcedMeasurementJob().inProgress());
+    JobPollResult result = pollWithBudget(dev, bus, 4);
+    TEST_ASSERT_EQUAL_UINT8(1u, result.callbacksUsed);
+    TEST_ASSERT_FALSE(result.phaseDeadlineActive);
+    bus.nowMs = c.armMs;
+    result = pollWithBudget(dev, bus, 1);
+    TEST_ASSERT_EQUAL_UINT8(0u, result.callbacksUsed);
+    TEST_ASSERT_TRUE(result.phaseDeadlineActive);
+    TEST_ASSERT_EQUAL_UINT32(c.armMs + 77u, result.phaseDeadlineMs);
+
+    bus.reg[cmd::REG_STATUS] = c.measuring ? cmd::MASK_STATUS_MEASURING : 0;
+    bus.nowMs = c.firstStatusMs;
+    result = pollWithBudget(dev, bus, 4);
+    if (!c.measuring) {
+      TEST_ASSERT_TRUE(result.state == JobState::DONE);
+      TEST_ASSERT_EQUAL_UINT8(2u, result.callbacksUsed);
+      TEST_ASSERT_TRUE(dev.measurementReady());
+      continue;
+    }
+    if (bus.nowMs == 1136) {
+      TEST_ASSERT_TRUE(result.state == JobState::WAITING);
+      TEST_ASSERT_TRUE(result.phaseDeadlineActive);
+      TEST_ASSERT_EQUAL_UINT32(1137u, result.phaseDeadlineMs);
+      bus.nowMs = 1137;
+      result = pollWithBudget(dev, bus, 4);
+    }
+    TEST_ASSERT_TRUE(result.status.is(Err::TIMEOUT));
+    TEST_ASSERT_TRUE(result.conversionState ==
+                     ConversionState::UNKNOWN_AFTER_TRIGGER_ERROR);
+    TEST_ASSERT_EQUAL_UINT8(1u, result.callbacksUsed);
+    TEST_ASSERT_EQUAL_HEX8(cmd::REG_STATUS, bus.lastReadReg);
+    TEST_ASSERT_FALSE(dev.hasSample());
+  }
+}
+
+void pollBusyStatusToLimit(BME280::BME280& dev, FakeBus& bus) {
+  bus.reg[cmd::REG_STATUS] = cmd::MASK_STATUS_MEASURING;
+  for (uint32_t i = 0; i < 255; ++i) {
+    const JobPollResult result = pollWithBudget(dev, bus, 4);
+    TEST_ASSERT_TRUE(result.state == JobState::WAITING);
+    TEST_ASSERT_EQUAL_UINT8(1u, result.callbacksUsed);
+    TEST_ASSERT_EQUAL_HEX8(cmd::REG_STATUS, bus.lastReadReg);
+  }
+}
+
+void test_forced_job_status_poll_limit_with_frozen_clock() {
+  FakeBus bus;
+  setBoschSyntheticCalibration(bus);
+  setRawSample(bus, 415148, 519888, 30000);
+  BME280::BME280 dev;
+  TEST_ASSERT_TRUE(dev.begin(makeConfig(bus)).ok());
+  TEST_ASSERT_TRUE(dev.startForcedMeasurementJob().inProgress());
+  triggerAndArmForcedJob(dev, bus);
+  bus.nowMs += dev.estimateMeasurementTimeMs();
+  pollBusyStatusToLimit(dev, bus);
+  JobPollResult result = pollWithBudget(dev, bus, 4);
+  TEST_ASSERT_TRUE(result.status.is(Err::TIMEOUT));
+  TEST_ASSERT_EQUAL_UINT8(1u, result.callbacksUsed);
+  TEST_ASSERT_EQUAL_HEX8(cmd::REG_STATUS, bus.lastReadReg);
+  TEST_ASSERT_FALSE(dev.hasSample());
+
+  // A final clear status at the limit permits the burst. The first job
+  // must reconcile the previous timeout, the next starts from known idle.
+  const uint32_t bounds[] = {514u, 258u};
+  for (uint32_t bound : bounds) {
+    const uint32_t calls = totalBusCalls(bus);
+    TEST_ASSERT_TRUE(dev.startForcedMeasurementJob().inProgress());
+    if (bound == 514u) {
+      pollBusyStatusToLimit(dev, bus);
+      bus.reg[cmd::REG_STATUS] = 0;
+      result = pollWithBudget(dev, bus, 1);
+      TEST_ASSERT_TRUE(result.phase == JobPhase::FORCE_TRIGGER);
+    }
+    triggerAndArmForcedJob(dev, bus);
+    bus.nowMs += dev.estimateMeasurementTimeMs();
+    pollBusyStatusToLimit(dev, bus);
+    bus.reg[cmd::REG_STATUS] = 0;
+    result = pollWithBudget(dev, bus, 4);
+    TEST_ASSERT_TRUE(result.state == JobState::DONE);
+    TEST_ASSERT_EQUAL_UINT32(bound, totalBusCalls(bus) - calls);
+  }
+}
+
 void test_forced_measurement_job_budget_and_raw_fixed_outputs() {
   FakeBus bus;
   setBoschSyntheticCalibration(bus);
@@ -5679,13 +5996,17 @@ void test_forced_measurement_job_budget_and_raw_fixed_outputs() {
                           static_cast<uint8_t>(result.kind));
   TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(JobPhase::FORCE_WAIT_TIME),
                           static_cast<uint8_t>(result.phase));
-  TEST_ASSERT_TRUE(result.phaseDeadlineActive);
+  TEST_ASSERT_FALSE(result.phaseDeadlineActive);
+  TEST_ASSERT_EQUAL_UINT32(0u, result.phaseDeadlineMs);
   TEST_ASSERT_EQUAL_HEX8(cmd::REG_CTRL_MEAS, bus.lastWriteReg);
   TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(Mode::FORCED),
                           bus.reg[cmd::REG_CTRL_MEAS] & cmd::MASK_CTRL_MEAS_MODE);
 
   const uint32_t callsBeforeDelay = totalBusCalls(bus);
   result = dev.pollJob(bus.nowMs, 1);
+  TEST_ASSERT_TRUE(result.phaseDeadlineActive);
+  TEST_ASSERT_EQUAL_UINT32(bus.nowMs + dev.estimateMeasurementTimeMs(),
+                           result.phaseDeadlineMs);
   TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(JobState::WAITING),
                           static_cast<uint8_t>(result.state));
   TEST_ASSERT_EQUAL_UINT8(0u, result.instructionsUsed);
@@ -5756,7 +6077,7 @@ void test_forced_measurement_job_success_clears_last_measurement_status() {
   TEST_ASSERT_TRUE(dev.begin(cfg).ok());
 
   TEST_ASSERT_TRUE(dev.startForcedMeasurementJob().inProgress());
-  (void)pollWithBudget(dev, bus, 1);
+  triggerAndArmForcedJob(dev, bus);
   bus.nowMs += dev.estimateMeasurementTimeMs();
   const JobPollResult result = pollUntilTerminal(dev, bus, 4);
   TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(JobState::DONE),
@@ -5774,7 +6095,7 @@ void test_forced_measurement_job_failure_preserves_last_measurement_status() {
   TEST_ASSERT_TRUE(dev.begin(cfg).ok());
 
   TEST_ASSERT_TRUE(dev.startForcedMeasurementJob().inProgress());
-  (void)pollWithBudget(dev, bus, 1);
+  triggerAndArmForcedJob(dev, bus);
 
   bus.nowMs += dev.estimateMeasurementTimeMs();
   bus.failReadRegEnabled = true;
@@ -5798,7 +6119,7 @@ void test_forced_measurement_job_measuring_status_does_not_read_raw_same_poll() 
   TEST_ASSERT_TRUE(dev.begin(cfg).ok());
 
   TEST_ASSERT_TRUE(dev.startForcedMeasurementJob().inProgress());
-  (void)pollWithBudget(dev, bus, 1);
+  triggerAndArmForcedJob(dev, bus);
 
   bus.nowMs += dev.estimateMeasurementTimeMs();
   bus.measuringStatusReadsRemaining = 1;
@@ -5825,7 +6146,7 @@ void test_forced_measurement_job_status_failure_clears_pending_state() {
   TEST_ASSERT_TRUE(dev.begin(cfg).ok());
 
   TEST_ASSERT_TRUE(dev.startForcedMeasurementJob().inProgress());
-  (void)pollWithBudget(dev, bus, 1);
+  triggerAndArmForcedJob(dev, bus);
 
   bus.nowMs += dev.estimateMeasurementTimeMs();
   bus.failReadReg = cmd::REG_STATUS;
@@ -5864,7 +6185,7 @@ void test_forced_measurement_job_stuck_measuring_times_out_without_raw_read() {
   TEST_ASSERT_TRUE(dev.begin(cfg).ok());
 
   TEST_ASSERT_TRUE(dev.startForcedMeasurementJob().inProgress());
-  (void)pollWithBudget(dev, bus, 1);
+  triggerAndArmForcedJob(dev, bus);
 
   bus.nowMs += dev.estimateMeasurementTimeMs();
   bus.reg[cmd::REG_STATUS] = cmd::MASK_STATUS_MEASURING;
@@ -6799,6 +7120,8 @@ void test_cancellation_preserves_last_good_state_across_mutating_phases() {
     const JobPollResult afterTrigger = pollWithBudget(dev, bus, 1);
     TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(JobPhase::FORCE_WAIT_TIME),
                             static_cast<uint8_t>(afterTrigger.phase));
+    TEST_ASSERT_FALSE(afterTrigger.phaseDeadlineActive);
+    TEST_ASSERT_EQUAL_UINT32(0u, afterTrigger.phaseDeadlineMs);
     const uint32_t callsBeforeCancel = totalBusCalls(bus);
     TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(Err::CANCELLED),
                             static_cast<uint8_t>(
@@ -6818,7 +7141,30 @@ void test_cancellation_preserves_last_good_state_across_mutating_phases() {
     SampleEnvelope after{};
     TEST_ASSERT_TRUE(dev.getSampleEnvelope(after).ok());
     assertSampleEnvelopeEqual(before, after);
-    (void)pollWithBudget(dev, bus, 0);
+    assertBusyReason(dev.startForcedMeasurementJob(),
+                     BusyReason::TERMINAL_RESULT_PENDING);
+    const JobPollResult cancelled = pollWithBudget(dev, bus, 0);
+    TEST_ASSERT_EQUAL_UINT32(afterTrigger.jobId, cancelled.jobId);
+    TEST_ASSERT_TRUE(cancelled.status.is(Err::CANCELLED));
+    TEST_ASSERT_TRUE(pollWithBudget(dev, bus, 0).state == JobState::IDLE);
+    TEST_ASSERT_EQUAL_UINT32(callsBeforeCancel, totalBusCalls(bus));
+
+    TEST_ASSERT_TRUE(dev.startForcedMeasurementJob().inProgress());
+    TEST_ASSERT_TRUE(dev.jobPhase() == JobPhase::FORCE_RECONCILE_STATUS);
+    bus.reg[cmd::REG_STATUS] = cmd::MASK_STATUS_MEASURING;
+    const JobPollResult busy = pollWithBudget(dev, bus, 4);
+    TEST_ASSERT_TRUE(busy.phase == JobPhase::FORCE_RECONCILE_STATUS);
+    TEST_ASSERT_EQUAL_UINT8(1u, busy.callbacksUsed);
+    TEST_ASSERT_EQUAL_UINT32(
+        1u, countWritesToRegSince(bus, cmd::REG_CTRL_MEAS, writeLogStart));
+    bus.reg[cmd::REG_STATUS] = 0;
+    const JobPollResult retrigger = pollWithBudget(dev, bus, 4);
+    TEST_ASSERT_EQUAL_UINT8(2u, retrigger.callbacksUsed);
+    TEST_ASSERT_TRUE(retrigger.phase == JobPhase::FORCE_WAIT_TIME);
+    TEST_ASSERT_FALSE(retrigger.phaseDeadlineActive);
+    TEST_ASSERT_EQUAL_UINT32(0u, retrigger.phaseDeadlineMs);
+    TEST_ASSERT_EQUAL_UINT32(
+        2u, countWritesToRegSince(bus, cmd::REG_CTRL_MEAS, writeLogStart));
   }
 }
 
@@ -6963,6 +7309,10 @@ void test_forced_job_wrap_and_conversion_timeout_are_independent() {
   JobPollResult result = pollWithBudget(dev, bus, 1);
   TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(JobState::WAITING),
                           static_cast<uint8_t>(result.state));
+  TEST_ASSERT_FALSE(result.phaseDeadlineActive);
+  TEST_ASSERT_EQUAL_UINT32(0u, result.phaseDeadlineMs);
+  result = pollWithBudget(dev, bus, 0);
+  TEST_ASSERT_TRUE(result.state == JobState::WAITING);
   TEST_ASSERT_TRUE(result.phaseDeadlineActive);
   TEST_ASSERT_EQUAL_UINT32(bus.nowMs + dev.estimateMeasurementTimeMs(),
                            result.phaseDeadlineMs);
@@ -7364,6 +7714,8 @@ int main() {
   RUN_TEST(test_sample_freshness_stale_when_hardware_config_dirty);
   RUN_TEST(test_sample_fresh_uses_wrap_safe_age_check);
   RUN_TEST(test_normal_mode_request_waits_for_fresh_cycle);
+  RUN_TEST(test_normal_mode_reads_completed_sample_during_next_conversion);
+  RUN_TEST(test_normal_mode_burst_error_preserves_sample_and_ends_request);
   RUN_TEST(test_normal_freshness_budget_covers_every_standby_tolerance);
   RUN_TEST(test_high_osr_normal_freshness_deadline_is_wrap_safe);
   RUN_TEST(test_forced_measurement_request_while_busy_tracks_completion);
@@ -7374,6 +7726,9 @@ int main() {
   RUN_TEST(test_set_mode_sleep_cancels_pending_measurement_request);
   RUN_TEST(test_raw_and_compensated_samples_remain_available_after_measurement_read);
   RUN_TEST(test_forced_measurement_job_budget_and_raw_fixed_outputs);
+  RUN_TEST(test_forced_job_allows_full_conversion_after_delayed_trigger);
+  RUN_TEST(test_forced_job_delayed_trigger_grace_is_fixed_even_with_late_polls);
+  RUN_TEST(test_forced_job_status_poll_limit_with_frozen_clock);
   RUN_TEST(test_forced_measurement_job_reports_in_progress_status);
   RUN_TEST(test_forced_measurement_job_success_clears_last_measurement_status);
   RUN_TEST(test_forced_measurement_job_failure_preserves_last_measurement_status);

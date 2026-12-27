@@ -677,43 +677,36 @@ void BME280::tick(uint32_t nowMs) {
     return;
   }
 
-  if (_config.mode == Mode::FORCED || _config.mode == Mode::NORMAL) {
-    const uint32_t waitMs = _measurementReadinessIntervalMs();
-    const uint32_t deadline = _measurementStartMs + waitMs;
-    if (!deadlineReached(nowMs, deadline)) {
-      return;
-    }
-  }
-
-  bool measuring = false;
-  Status st = isMeasuring(measuring);
-  if (!st.ok()) {
-    if (_config.mode == Mode::FORCED &&
-        _conversionState != ConversionState::IDLE) {
-      _conversionState = ConversionState::UNKNOWN_AFTER_TRIGGER_ERROR;
-    }
-    _finishMeasurementRequest(st);
+  const uint32_t deadline =
+      _measurementStartMs + _measurementReadinessIntervalMs();
+  if (!deadlineReached(nowMs, deadline)) {
     return;
   }
-  if (measuring) {
-    if (_config.mode == Mode::FORCED) {
-      _conversionState = ConversionState::IN_PROGRESS;
-    }
-    if (deadlineReached(nowMs, _measurementDeadlineMs) ||
-        _measurementStatusPolls >= MEASURING_READY_MAX_POLLS) {
-      if (_config.mode == Mode::FORCED) {
+
+  // In NORMAL mode a later conversion may already be running. Bosch section
+  // 4.1 guarantees a coherent last result when read in one complete burst.
+  if (_config.mode == Mode::FORCED) {
+    bool measuring = false;
+    const Status st = isMeasuring(measuring);
+    if (!st.ok()) {
+      if (_conversionState != ConversionState::IDLE) {
         _conversionState = ConversionState::UNKNOWN_AFTER_TRIGGER_ERROR;
       }
-      _finishMeasurementRequest(
-          Status::Error(Err::TIMEOUT));
+      _finishMeasurementRequest(st);
       return;
     }
-    _measurementStatusPolls++;
-    _lastMeasurementStatus = Status::Error(Err::IN_PROGRESS);
-    return;
-  }
-
-  if (_config.mode == Mode::FORCED) {
+    if (measuring) {
+      if (deadlineReached(nowMs, _measurementDeadlineMs) ||
+          _measurementStatusPolls >= MEASURING_READY_MAX_POLLS) {
+        _conversionState = ConversionState::UNKNOWN_AFTER_TRIGGER_ERROR;
+        _finishMeasurementRequest(Status::Error(Err::TIMEOUT));
+        return;
+      }
+      _conversionState = ConversionState::IN_PROGRESS;
+      _measurementStatusPolls++;
+      _lastMeasurementStatus = Status::Error(Err::IN_PROGRESS);
+      return;
+    }
     _conversionState = ConversionState::IDLE;
   }
 
@@ -721,7 +714,7 @@ void BME280::tick(uint32_t nowMs) {
   CompensatedSample candidateCompensated{};
   int32_t candidateTFine = 0;
 
-  st = _readRawData(candidateRaw);
+  Status st = _readRawData(candidateRaw);
   if (!st.ok()) {
     _finishMeasurementRequest(st);
     return;
@@ -1691,22 +1684,29 @@ JobPollResult BME280::pollJob(uint32_t nowMs, uint8_t maxInstructions) {
         }
         _jobForcedTriggerMayHaveReached = true;
         _conversionState = ConversionState::IN_PROGRESS;
-        _startMeasurementTracking(nowMs);
-        _jobDeadlineMs = nowMs + estimateMeasurementTimeMs();
-        _jobDeadlineActive = true;
+        _measurementRequested = true;
+        _measurementStartMs = nowMs;
+        // The poll timestamp predates the write. Yield even with spare budget
+        // so the conversion wait starts from a post-write observation.
+        _jobDeadlineActive = false;
         _jobPhase = JobPhase::FORCE_WAIT_TIME;
-        break;
+        _jobState = JobState::WAITING;
+        return _jobResult(instructionsUsed);
       }
 
       case JobPhase::FORCE_WAIT_TIME:
+        if (!_jobDeadlineActive) {
+          _jobDeadlineMs = nowMs + estimateMeasurementTimeMs();
+          _jobDeadlineActive = true;
+        }
         if (!deadlineReached(nowMs, _jobDeadlineMs)) {
           _jobState = JobState::WAITING;
           _jobStatus = Status::Error(Err::IN_PROGRESS);
           _lastMeasurementStatus = _jobStatus;
           return _jobResult(instructionsUsed);
         }
-        _jobDeadlineMs = _measurementDeadlineMs;
-        _jobDeadlineActive = true;
+        // A late first status check must not extend the grace period.
+        _jobDeadlineMs += _config.conversionReadyTimeoutMs;
         _jobWaitPolls = 0;
         _jobPhase = JobPhase::FORCE_READ_STATUS;
         break;

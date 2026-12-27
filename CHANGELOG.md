@@ -15,6 +15,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   keeps the old global defines.
 - Unified author, copyright and contact metadata: THYMOS Solution s.r.o., Jan Havelka, info@thymos.cz.
 
+### Fixed
+
+- Normal-mode requests now capture a coherent sample after the freshness
+  wait even when the next conversion is already running.
+- Staged forced measurements now start the conversion wait on the first
+  poll after the trigger write, keeping bus latency out of the readiness
+  grace period. Poll again promptly to minimize added latency.
+
 ## [2.2.0] - 2026-09-12
 
 ### Added

@@ -277,6 +277,22 @@ the same envelope to start `startForcedMeasurementJob()` and advance it with
 `getSampleEnvelope()` returns the atomically committed sample, timestamp,
 sample sequence, and configuration generation without touching I2C.
 
+The poll that writes the forced trigger returns `WAITING` in
+`FORCE_WAIT_TIME` with `phaseDeadlineActive == false` and
+`phaseDeadlineMs == 0`. Schedule another poll promptly using a fresh
+clock reading, even if the millisecond value has not changed. A budget
+of zero is sufficient. This call sets the conversion deadline once, so time
+spent acquiring the bus and writing the trigger cannot consume the sensor's
+conversion interval. A delayed poll adds latency. Keep the original
+`ownerDeadlineMs` and check it before every poll.
+
+For example, if a trigger poll starts at 1000 ms and its write completes at
+1040 ms, a poll at 1040 ms starts a 77 ms wait ending at 1117 ms. With
+20 ms of grace, a busy status at 1137 ms ends the job with `TIMEOUT`.
+A late status check does not extend grace. If the status is already clear,
+the job can read the sample within the remaining callback budget. Use the
+active flag to distinguish an inactive deadline from one that wraps to zero.
+
 `requestMeasurement()` plus scheduled `tick(nowMs)` remains a synchronous
 compatibility path for simpler single-owner applications:
 
@@ -336,13 +352,17 @@ cancellation after the trigger can leave `ConversionState` as
 `UNKNOWN_AFTER_TRIGGER_ERROR`; the next staged forced job reconciles
 `status.measuring` before it may issue one new trigger. The driver never replays
 an ambiguous trigger. Once settings are synchronized, steady forced sampling
-writes only `ctrl_meas`; `ctrl_hum` is latched during configuration apply and is
-not rewritten for every sample. In normal mode, the compatibility scheduler
-waits the worst phase interval (two configured conversion bounds plus one standby
-interval) before reading so the sample is fresh relative to the request. An
-ambiguous existing forced conversion receives one full configured conversion
-interval plus readiness grace. These bounds remain wrap-safe across `uint32_t`
-rollover.
+writes only `ctrl_meas`. Configuration apply already latched `ctrl_hum`.
+An ambiguous existing forced conversion receives one full configured
+conversion interval plus readiness grace.
+
+In normal mode, budget one burst and no status read on the first eligible
+`tick()`. The wait covers two estimated conversions and maximum standby.
+Freshness depends on continued cycling at the configured rate. Bosch
+sections 3.3.4 and 4.1 describe how one `0xF7..0xFE` burst returns a
+coherent result even when a subsequent conversion is underway. In forced
+mode, budget one status read per eligible tick and one burst when ready.
+Both modes use wrap-safe deadlines across `uint32_t` rollover.
 
 `hasSample()` means the latest successful raw/compensated sample is cached; it
 does not by itself prove freshness for the current request. Use

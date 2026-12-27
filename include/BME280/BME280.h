@@ -178,7 +178,7 @@ enum class JobPhase : uint8_t {
   APPLY_CTRL_MEAS,         ///< Latch oversampling and configured operating mode
   FORCE_RECONCILE_STATUS,  ///< Resolve an ambiguous prior trigger through status
   FORCE_TRIGGER,           ///< Issue exactly one forced ctrl_meas write
-  FORCE_WAIT_TIME,         ///< Local-only wait for the estimated conversion time
+  FORCE_WAIT_TIME,         ///< First poll after trigger arms the local conversion wait
   FORCE_READ_STATUS,       ///< Bounded conversion-ready status polling
   FORCE_READ_DATA,         ///< Coherent raw data burst read
   FORCE_COMPENSATE,        ///< Local-only validation, compensation, and sample commit
@@ -233,8 +233,8 @@ struct JobPollResult {
   JobState state = JobState::IDLE; ///< Job state after this poll
   Status status = Status::Ok();    ///< OK, IN_PROGRESS, or terminal error
   ConversionState conversionState = ConversionState::IDLE; ///< Post-poll forced state
-  bool phaseDeadlineActive = false; ///< True when phaseDeadlineMs is meaningful
-  uint32_t phaseDeadlineMs = 0;     ///< Active chip-phase deadline, not an owner deadline
+  bool phaseDeadlineActive = false; ///< True for a valid deadline, even when it wraps to zero
+  uint32_t phaseDeadlineMs = 0;     ///< Chip-phase deadline, zero when inactive
   uint8_t callbacksUsed = 0;       ///< Transport callbacks issued by this poll
   uint8_t instructionsUsed = 0;    ///< Compatibility alias of callbacksUsed
 };
@@ -407,7 +407,7 @@ struct SettingsSnapshot {
   uint32_t configGeneration = 0;               ///< Current synchronized config generation
   uint32_t sampleSequence = 0;                 ///< Sequence of the latest committed sample
   uint32_t sampleConfigGeneration = 0;         ///< Settings generation tagged on the sample
-  uint32_t measurementStartMs = 0;            ///< Timestamp of last measurement trigger
+  uint32_t measurementStartMs = 0;            ///< Tracking start (trigger poll time for staged jobs)
   uint32_t sampleTimestampMs = 0;             ///< Timestamp of the last cached sample
   int32_t tFine = 0;                          ///< Last t_fine intermediate value
   RawSample rawSample = {};                   ///< Last raw ADC sample
@@ -491,6 +491,9 @@ public:
   Status begin(const Config& config);
   
   /// Process pending measurement operations (call regularly from task context).
+  /// Before the wait expires, no I2C is issued. The first eligible NORMAL tick
+  /// reads one complete data burst even during the next conversion. FORCED
+  /// checks status first and reads the burst only when measuring has cleared.
   /// Measurement errors are retained in lastMeasurementStatus() and
   /// SettingsSnapshot::lastMeasurementStatus because tick() itself is void.
   /// A status-read, raw-read, or compensation failure terminates the current
@@ -541,6 +544,10 @@ public:
   Status startInitJob(const Config& config);
 
   /// Start a staged forced-mode measurement job.
+  /// The poll that writes the trigger returns WAITING in FORCE_WAIT_TIME with
+  /// no active deadline. Poll again promptly with a current timestamp to arm
+  /// the full conversion wait without I2C. A zero callback budget suffices.
+  /// Delaying this poll adds latency. Keep the original application deadline.
   /// @return IN_PROGRESS when accepted, RESYNC_REQUIRED when cached device
   ///         state is not valid for measurement, or another error
   Status startForcedMeasurementJob();
@@ -595,6 +602,10 @@ public:
 
   /// Advance the active staged job.
   /// A zero callback budget still permits bounded local-only phase transitions.
+  /// A successful forced trigger ends its poll even with unused budget. The
+  /// next call sets the wait deadline from its own nowMs. Check
+  /// JobPollResult::phaseDeadlineActive because an active deadline can wrap
+  /// to zero.
   /// Natural terminal results are returned only by the poll that reaches them;
   /// cancellation results are retained until exactly one poll retrieves them.
   /// @param nowMs Current timestamp in milliseconds
@@ -766,10 +777,11 @@ public:
   /// In FORCED mode: triggers measurement if idle.
   /// If an existing forced conversion is detected, the scheduler reserves one
   /// complete configured conversion interval plus readiness grace from the
-  /// detection time. In NORMAL mode it reserves the worst phase interval (two
-  /// conversions plus one standby interval) before reading, so the sample is
-  /// fresh relative to the request even when the request arrives just after a
-  /// conversion starts. All intervals use wrap-safe unsigned deadlines.
+  /// detection time. In NORMAL mode it reserves two estimated conversions
+  /// plus the maximum standby interval before reading. This gives a fresh
+  /// result if the sensor continues cycling as configured. A single burst
+  /// keeps the result coherent during a later conversion (Bosch section 4.1).
+  /// All intervals use wrap-safe unsigned deadlines.
   /// Returns IN_PROGRESS if a request is accepted or an already-running forced
   /// conversion can be tracked, BUSY if a driver request is already pending,
   /// or admission BUSY as described by the class hardware-operation contract,

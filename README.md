@@ -263,6 +263,15 @@ expired owner deadline is represented by
 driver's current chip-phase deadline and must not replace or renew the owner
 deadline.
 
+After a successful forced trigger, `pollJob()` returns `WAITING` in
+`FORCE_WAIT_TIME` even if it has callback budget left. The trigger poll's
+timestamp precedes the write, so `phaseDeadlineActive` is false and
+`phaseDeadlineMs` is zero. **Poll again promptly** with a current timestamp.
+This call starts the full conversion wait without I2C, even with zero budget.
+A delayed call adds latency. The grace period follows the scheduled end of
+that wait, even if the first status check is late. Always check the active
+flag because a valid deadline can wrap to zero.
+
 `begin()` and `startInitJob()` are initialization boundaries, not transactional
 reconfiguration calls. Once admitted, each clears the previous local runtime
 state before validating the new configuration or touching I2C. If validation,
@@ -283,13 +292,19 @@ Use typed setters or `startApplySettingsJob()` for runtime settings changes.
 - `Status getCalibration(Calibration& out)` - Return cached calibration coefficients
 - `Status readCalibrationRaw(CalibrationRaw& out)` - Read the complete calibration image in exactly two bursts; `tp[25]` is register `0xA1` / `dig_H1`
 
-Forced mode is an on-demand policy: `begin()` and `setMode(FORCED)` keep the hardware in
-sleep until `requestMeasurement()` writes the forced-mode trigger. Normal-mode requests
-wait the worst phase interval (two maximum configured conversions plus one standby
-interval) before reading registers, so the returned sample is fresh relative to the
-request even if it arrived just after a conversion started. Ambiguous existing forced
-conversions receive one complete configured conversion interval plus readiness grace.
-All of these deadlines remain wrap-safe across `uint32_t` rollover.
+In forced mode, `begin()` and `setMode(FORCED)` keep the hardware asleep
+until an explicit trigger. Synchronous `requestMeasurement()` starts timing
+after the write. If it detects an existing conversion, it allows one full
+conversion interval plus readiness grace from detection. The first eligible
+`tick()` checks status and reads data only when measuring has cleared.
+
+In normal mode, `requestMeasurement()` schedules a wait of two estimated
+conversions plus maximum standby. If the sensor keeps cycling as configured,
+this allows a full conversion to start and finish after the request. The
+first eligible `tick()` reads the last completed result in one eight-byte
+burst without polling for idle. During a later conversion, register
+shadowing keeps the burst coherent (Bosch sections 3.3.4 and 4.1).
+Both modes use wrap-safe deadlines across `uint32_t` rollover.
 
 A terminal status-read, raw-read, or compensation error ends the compatibility
 request. Later `tick()` calls perform no I2C until the owner explicitly calls
@@ -444,7 +459,8 @@ sample remains explicitly stale under its prior generation.
 |-----|--------------------------|-------|
 | `begin()` | chip ID read, sleep write, idle-status read, one NVM status read, calibration reads, full settings writes, settings readback | Quiesces first so calibration cannot race a normal-mode image copy; staged init owns repeated polling |
 | `requestMeasurement()` in forced mode | status read, `ctrl_meas` write | Returns `IN_PROGRESS` when accepted |
-| `tick()` after deadline | status read, one `0xF7..0xFE` burst read | Captures coherent pressure, temperature, and humidity ADC bytes |
+| Eligible `tick()` in normal mode | One `0xF7..0xFE` burst read | Captures the latest complete result even during another conversion |
+| Eligible `tick()` in forced mode | One status read, then one `0xF7..0xFE` burst if ready | A busy status defers capture or ends the request on timeout |
 | `setMode()` / `setOversamplingT/P()` | sleep/desired `ctrl_meas` write, idle-status read, optional normal-mode restore, settings readback | Invalid settings are rejected before I2C; these setters never write `config` and therefore do not reset IIR history |
 | `setOversamplingH()` | sleep/desired `ctrl_meas` write, idle-status read, `ctrl_hum` write, `ctrl_meas` latch, settings readback | `ctrl_meas` latches humidity oversampling |
 | `setFilter()` / `setStandby()` | sleep write, idle-status read, `config` write, optional normal-mode restore, settings readback | Skips `config` and marks dirty if measuring persists after the sleep request |
@@ -470,7 +486,7 @@ All transport callbacks are synchronous and individually bounded by
 | `begin()` | A fixed sleep-first sequence including one idle check, one NVM status read, and verified full settings apply; each transport callback receives `Config::i2cTimeoutMs` |
 | `probe()` | One chip-ID register read through raw I2C, bounded by `Config::i2cTimeoutMs` |
 | `requestMeasurement()` | Forced mode performs one status read and one mode write; normal mode schedules work and returns |
-| `tick()` | Before deadline: no I2C. After deadline: one status read and one `0xF7..0xFE` burst read |
+| `tick()` | No I2C before eligibility. Normal mode uses one burst. Forced mode uses one status read and at most one burst per eligible tick |
 | Typed setters | Sleep/desired write, one idle-status read, only the needed settings writes, and one `0xF2..0xF5` readback |
 | `recover()` | Chip-ID read, sleep/idle transition, one NVM status read, calibration reload, and verified full settings resync |
 | `softReset()` | Reset write, one NVM status read, calibration reload, and verified settings resync |
@@ -629,7 +645,7 @@ Not part of the library. These simulate project-level glue and keep examples sel
 4. Memory behavior: no heap allocation in steady-state library operation.
 5. Error handling: all fallible APIs return `Status`; no exceptions and no silent failures.
 6. Health behavior: `OFFLINE` is an observational threshold state, not an admission gate. Explicit owner-directed operations may touch I2C; a tracked success returns health to `READY`. `probe()` remains raw diagnostic I2C and does not itself clear `OFFLINE`.
-7. Measurement scheduling requires `Config::nowMs`. `begin()` does not fail without it, but `requestMeasurement()` returns `INVALID_CONFIG` if no monotonic clock is injected.
+7. `requestMeasurement()` returns `INVALID_CONFIG` without `Config::nowMs`. Both `begin()` and staged forced jobs work without the hook. Staged timing uses the explicit poll timestamp.
 8. Multi-register configuration failures and successful diagnostic raw writes to config/control/reset registers set `hardwareConfigDirty()` and expose the dirty-state cause in `hardwareConfigDirtyError()` and `SettingsSnapshot`.
 9. Driver instances are not thread-safe and public APIs are not ISR-safe. Shared-bus users must serialize access externally.
 10. Typed setters first queue sleep without a status pre-read. The single post-sleep `0xF3..0xF4` read checks both `measuring` and mode; a busy or non-SLEEP device prevents later settings writes and sets dirty state.
