@@ -1,35 +1,31 @@
 # BME280 Driver Library
 
-Production-oriented BME280 I2C driver for ESP32 systems using
-Arduino/PlatformIO or ESP-IDF.
+C++17 I2C driver for the Bosch BME280 on ESP32-S2 and ESP32-S3. The same
+core works with Arduino/PlatformIO and native ESP-IDF. The application
+supplies the bus, transport callbacks and timebase.
 
-The latest tagged version is
-[v2.2.0](https://github.com/janhavelka/BME280/releases/tag/v2.2.0). This README
-describes that version; later development is recorded under
-[Unreleased](CHANGELOG.md#unreleased).
+**This README describes the development branch.** The latest release is
+[v2.2.0](https://github.com/janhavelka/BME280/releases/tag/v2.2.0).
+The [unreleased changes](CHANGELOG.md#unreleased) include two timing fixes.
+Normal mode can now capture a completed sample during the next conversion.
+For staged forced measurements, poll promptly after the trigger write to
+start the conversion wait.
 
-Validation status: native tests, sanitizers, contract guards, package checks,
-Arduino/PlatformIO builds, and native ESP-IDF builds run in CI. Retained
-ESP32-S2/Arduino HIL includes a clean-source 61-minute campaign and an expanded
-60-minute campaign plus final flashed gate. The `v2.2.0` driver and example
-implementations, excluding generated version metadata, are unchanged from
-clean commit `0c83e03`, which completed an
-ESP32-S3/Arduino gate, a 29-minute bounded mixed soak, destructive
-configuration-resynchronization coverage, and wrong-address recovery. These
-runs finished with no classified `FAIL` or `TIMEOUT` rows and a verified safe
-state. They are functional evidence, not electrical, environmental-accuracy,
-or every-target qualification.
-See `docs/HARDWARE_VALIDATION.md` for provenance, totals, and evidence
-boundaries.
+CI runs host tests, sanitizers, contract and package checks, and Arduino
+and ESP-IDF builds for both targets. The [hardware validation record](docs/HARDWARE_VALIDATION.md)
+covers earlier Arduino revisions. Those runs predate the timing fixes.
 
-## Features
+## Choosing an API
 
-- **Injected I2C transport** - no Wire dependency in library code
-- **Framework-neutral core** - Arduino and ESP-IDF integration live behind callbacks/adapters
-- **Health monitoring** - observational state tracking (READY/DEGRADED/OFFLINE)
-- **Deterministic behavior** - no unbounded loops, no heap allocations
-- **Managed synchronous lifecycle** - visible reset/NVM readiness status and tick-driven measurement polling
-- **Staged job API** - zero-I2C admission, exclusive hardware ownership, cancellation, identity, public phases, and bounded callback budgets for init, forced measurement, config apply, resync, and explicit soft reset
+- Use `begin()` for synchronous initialization and `requestMeasurement()`
+  with `tick()` for one sample. Provide `Config::nowMs` for this path.
+- Use staged jobs to limit transport callbacks per poll. Initialization,
+  forced capture, settings changes, resynchronization and reset all support
+  `pollJob(nowMs, budget)`. Staged jobs work without a clock hook.
+
+Use one monotonic millisecond clock for the hook, ticks and polls. The core
+uses no heap allocation in steady state. Each I2C callback is synchronous
+and must enforce its own timeout.
 
 ## Installation
 
@@ -38,16 +34,17 @@ boundaries.
 Add to `platformio.ini`:
 
 ```ini
-lib_deps = 
+lib_deps =
   https://github.com/janhavelka/BME280.git#v2.2.0
 ```
 
-Production consumers should pin an exact tag or commit. Do not use an unpinned
-branch for a qualified firmware build.
+This example installs the released driver. To use the timing fixes before
+the next release, replace `v2.2.0` with the full commit ID you have tested.
 
 ### Manual
 
-Copy `include/BME280/` and `src/` to your project.
+Compile `src/BME280.cpp` as C++17 and add `include/` to the compiler's
+include path. Keep the `BME280/` directory under it.
 
 ### ESP-IDF Component
 
@@ -56,8 +53,8 @@ project through `EXTRA_COMPONENT_DIRS` or your component manager workflow and
 provide application-owned I2C callbacks through `BME280::Config`.
 
 The core component does not configure pins, create I2C buses, log, or include
-Arduino or ESP-IDF framework headers. Applications should inject `Config::nowMs`
-for synchronous scheduling and timestamped diagnostics. During `pollJob(nowMs,
+Arduino or ESP-IDF framework headers. Supply `Config::nowMs` for
+`requestMeasurement()` and timestamped synchronous diagnostics. During `pollJob(nowMs,
 ...)` and `tick(nowMs)`, the supplied argument is the authoritative time for
 that call, including health updates made by its transport callbacks.
 
@@ -67,12 +64,19 @@ without including Arduino source or compatibility facades.
 
 ## Quick Start
 
+This Arduino example reads one sample in the default forced mode. Copy
+`examples/common/I2cTransport.h` into the sketch directory. Adjust SDA, SCL
+and the address for your board. The sensor must have completed power-on
+reset before `device.begin()`.
+
 ```cpp
+#include <Arduino.h>
 #include <Wire.h>
-#include "BME280/BME280.h"
-#include "examples/common/I2cTransport.h"
+#include <BME280/BME280.h>
+#include "I2cTransport.h"
 
 BME280::BME280 device;
+bool pending = false;
 
 uint32_t appNowMs(void*) {
   return millis();
@@ -84,59 +88,68 @@ void setup() {
     Serial.println("I2C initialization failed");
     return;
   }
-  
+
   BME280::Config cfg;
   cfg.i2cWrite = transport::wireWrite;
   cfg.i2cWriteRead = transport::wireWriteRead;
   cfg.i2cUser = &Wire;
   cfg.nowMs = appNowMs;
   cfg.i2cAddress = 0x76;
-  cfg.i2cTimeoutMs = 50;
-  cfg.nvmReadyTimeoutMs = 10;
-  cfg.conversionReadyTimeoutMs = 20;
-  
+
   auto status = device.begin(cfg);
-  if (!status.ok()) {
-    Serial.printf("Init failed: %s\n", status.msg);
-    return;
+  if (status.ok()) {
+    status = device.requestMeasurement();
+    pending = status.inProgress();
   }
-  
-  Serial.println("Device initialized!");
+  if (!pending) {
+    Serial.println(status.msg);
+  }
 }
 
 void loop() {
+  if (!pending) return;
   device.tick(millis());
-  
-  // Your code here
+  auto status = device.lastMeasurementStatus();
+  if (status.inProgress()) return;
+
+  pending = false;
+  BME280::Measurement sample{};
+  if (status.ok()) status = device.getMeasurement(sample);
+  if (!status.ok()) {
+    Serial.println(status.msg);
+    return;
+  }
+  if (sample.temperatureValid) Serial.printf("%.2f C\n", sample.temperatureC);
+  if (sample.pressureValid) Serial.printf("%.0f Pa\n", sample.pressurePa);
+  if (sample.humidityValid) Serial.printf("%.2f %%RH\n", sample.humidityPct);
 }
 ```
 
-The example adapter returns terminal `TransportResult` values and maps Arduino
-`Wire` failures to address NACK, data NACK, timeout, bus, or other transport
-causes. Every callback makes exactly one physical attempt; write-read uses a
-combined pointer write and repeated START, and success requires exact byte
-counts. Adapters must not retry, recover the bus, or return driver-level
-`Status` values. The core maps results to canonical `I2C_*` status codes and
-retains only numeric adapter detail, never adapter-owned message storage.
+`begin()` checks idle and NVM readiness once each. If it returns `BUSY`, the application
+can schedule a later initialization attempt or use `startInitJob()`.
+For another sample, call `requestMeasurement()` again after consuming the
+result. `tick()` alone never starts a measurement.
 
-`transport::initWire()` establishes the Arduino example's startup timeout. On
-ESP32, each example callback then applies its supplied `timeoutMs` to the
-selected `TwoWire` instance before the transaction, clamping values above the
-16-bit Wire limit to 65,535 ms; other Wire platforms retain their externally
-configured timeout. A production shared-bus callback must treat
-`i2cTimeoutMs` as one end-to-end budget covering lock acquisition and the
-transfer. The separate `conversionReadyTimeoutMs` is chip-level grace after the
-estimated conversion or idle time. Inject `Config::nowMs` for synchronous
-scheduling and meaningful timestamps; absent an injected or explicit poll/tick
-time, timestamp values are zero and the matching validity flag is false.
-`examples/common/I2cTransport.h` is example-only glue; when manually copying only `include/` and
-`src/`, provide equivalent `Config::i2cWrite` and `Config::i2cWriteRead` callbacks in
-your application.
+### Transport callbacks
 
-For optional sensor slots, only a definite `TransportErr::NACK_ADDRESS` during
-a chip-ID presence check becomes `DEVICE_NOT_FOUND`. A phase-ambiguous NACK,
-data NACK, bus error, transaction timeout, short transfer, or generic I2C fault
-remains a transport fault and must not be collapsed into optional absence.
+Return a terminal `TransportResult` with exact transfer counts. Use a
+combined pointer write and repeated START for register reads. Each
+callback may attempt the transfer once. Keep retries and bus recovery in
+the application. The driver reports a typed status and retains the numeric
+adapter detail.
+
+On ESP32 the example applies the supplied timeout to the selected `TwoWire`
+instance, clamped to 65,535 ms. A short `requestFrom()` result maps to
+`I2C_SHORT_TRANSFER` because the byte count cannot identify the cause.
+A shared-bus adapter must fit lock acquisition and transfer into one
+`i2cTimeoutMs` budget. The separate `conversionReadyTimeoutMs` gives the
+chip additional time to finish a forced conversion or become idle.
+
+Only a definite `TransportErr::NACK_ADDRESS` can become
+`DEVICE_NOT_FOUND`. This mapping applies during synchronous `begin()`,
+`probe()` and the chip-ID read of staged initialization. Other transfers
+report `I2C_NACK_ADDR`. Preserve ambiguous NACKs, data NACKs, bus errors,
+timeouts and short transfers as transport faults when probing optional slots.
 
 ## Hardware Integration Notes
 
@@ -150,13 +163,13 @@ remains a transport fault and must not be collapsed into optional absence.
 
 The library does not own I2C. A production shared-bus application should own
 the bus handle, pins, clock, pullups, timeout policy, reset/recovery procedure,
-and lock/mutex outside the driver. Serialize every driver call that can touch
-I2C, do not call driver APIs from ISRs, and call `tick()` from a task or
+and lock/mutex outside the driver. Serialize all access to a shared driver instance, including cached
+reads. Keep driver calls out of ISRs and call `tick()` from a task or
 scheduler that is not blocked by console input. Transport callbacks must
 complete synchronously and must not recursively call into the same
 `BME280::BME280` instance.
 
-See `docs/PRODUCTION_SHARED_BUS_GUIDE.md` for a production integration pattern
+See the [shared-bus guide](docs/PRODUCTION_SHARED_BUS_GUIDE.md) for a production integration pattern
 covering an application-owned bus manager, driver-instance serialization,
 finite transfer timeouts, scheduled measurement polling, shared-bus recovery,
 and HIL evidence expectations.
@@ -183,11 +196,13 @@ if (device.state() == BME280::DriverState::OFFLINE) {
 
 // Get current health-session statistics
 Serial.printf("Failures: %u consecutive, %lu session total\n",
-              device.consecutiveFailures(), device.totalFailures());
+              static_cast<unsigned>(device.consecutiveFailures()),
+              static_cast<unsigned long>(device.totalFailures()));
 ```
 
-`begin()` starts a new health session and resets the total success/failure
-counters. Successful tracked transfers increment `totalSuccess()`. Transport
+An admitted `begin()` or `startInitJob()` resets the health counters.
+Tracking starts after successful initialization. Each successful tracked
+transfer increments `totalSuccess()`. Transport
 failures, plus semantic chip-ID/calibration/NVM/config-readiness failures found
 during recovery, reset, or staged resynchronization, increment
 `totalFailures()` and may move the driver to `DEGRADED` or `OFFLINE`.
@@ -217,7 +232,7 @@ or calibration remains invalid. Check the operation's returned `Status`;
 - `void tick(uint32_t nowMs)` - Process pending compatibility measurement operations; the supplied time is authoritative for this call and must share the application's monotonic timebase
 - `void end()` - Zero-I2C, idempotent unbind that clears callbacks and cached runtime state; it does not put the sensor to sleep
 - `bool isInitialized()` - True only while the current initialization session remains valid; an admitted failed `begin()` or init job clears it
-- `const Config& getConfig()` - Cached configuration snapshot owned by the driver
+- `const Config& getConfig()` - Reference to the driver's current configuration. Copy it before reinitializing the instance.
 - `SensorSettings sensorSettings()` - Compact zero-I2C snapshot of typed chip settings, separate from transport/time/health policy
 
 ### Diagnostics
@@ -225,8 +240,8 @@ or calibration remains invalid. Check the operation's returned `Status`;
 - `Status probe()` - Check device presence and chip ID through raw I2C without health tracking
 - `Status recover()` - Synchronous non-reset resync; verifies identity, requests sleep and confirms idle before checking NVM readiness, reloads calibration, reapplies cached config, and invalidates cached samples on success
 - `Status invalidateDeviceState()` - Zero-I2C owner boundary for removal, hotplug, or possible device replacement; measurements remain blocked until full initialization/resync reloads identity, calibration, and configuration
-- `Status getSettings(SettingsSnapshot& out)` - Populate a snapshot of cached config and runtime state (no I2C)
-- `Status lastMeasurementStatus()` - Last measurement request, polling, raw-read, or compensation status retained because `tick()` is void
+- `Status getSettings(SettingsSnapshot& out)` - Copy the current cached settings, diagnostics and sample without I2C, even before initialization
+- `Status lastMeasurementStatus()` - Latest status recorded by the request, tick or staged forced measurement path
 
 ### Staged I2C Jobs
 
@@ -277,7 +292,10 @@ reconfiguration calls. Once admitted, each clears the previous local runtime
 state before validating the new configuration or touching I2C. If validation,
 identity, calibration, or configuration then fails, the instance remains
 `UNINIT`; the previous initialized session and cached sample are not restored.
-Use typed setters or `startApplySettingsJob()` for runtime settings changes.
+To reuse the current settings, copy them first with `auto cfg = device.getConfig()`.
+Passing the driver's own reference directly to either initialization call
+would clear that configuration before validation. Use typed setters or
+`startApplySettingsJob()` for runtime settings changes.
 
 ### Measurement
 
@@ -321,20 +339,26 @@ new trigger only after the prior state is known idle. A synchronized steady
 forced sample writes only `ctrl_meas`, then checks status and burst-reads data;
 `ctrl_hum` is written during configuration apply, not before every sample.
 
-Raw and fixed-point outputs are first-class. `CompensatedSample::pressurePa` is
-integer Pascals for control and telemetry paths; `Measurement` is a float
-convenience view over cached compensated data.
+After `tick()`, read `lastMeasurementStatus()` or the corresponding field
+in `SettingsSnapshot`.
+An accepted request sets `IN_PROGRESS`. Successful capture sets `OK` and
+a failed capture records the original error. A second request while one is
+pending can record `BUSY` without cancelling the first. Use
+`SettingsSnapshot::measurementRequested` to check for pending work.
 
-`tick()` does not return a `Status`. Measurement scheduler and capture results are
-retained in `lastMeasurementStatus()` and `SettingsSnapshot::lastMeasurementStatus`.
-The value is `IN_PROGRESS` while a request is pending, `OK` after a sample is
-captured, and the original transport or compensation error when a polling,
-burst-read, or compensation step fails.
+### Sample lifetime
 
-Raw and fixed-point cached samples remain readable after later refresh failures
-unless a successful resync invalidates them. Use `sampleFreshness()` or
-`SettingsSnapshot::sampleFreshness` to distinguish fresh samples from
-stale-but-readable samples after errors or uncertain hardware configuration.
+`getMeasurement()` consumes an unread sample once. The raw, fixed-point and
+envelope getters are non-consuming and can return stale data. Check
+`sampleFreshness()` and use `sampleFresh(nowMs, maxAgeMs)` when age matters.
+
+| Event | Cached sample |
+|-------|---------------|
+| New measurement pending or failed | Previous data remains readable. With valid, unchanged settings, a non-OK measurement status gives `STALE_AFTER_ERROR`, including during `IN_PROGRESS`. |
+| Dirty configuration or invalid calibration | Any retained sample is `STALE_AFTER_CONFIG_DIRTY`. |
+| Successful staged settings apply, resync or reset | With valid calibration, a retained sample is `STALE_AFTER_CONFIG_CHANGE`. Applying settings alone cannot repair invalid calibration. |
+| Successful synchronous setter or `recover()` | Cleared. A failed `recover()` preserves the envelope but can change freshness. |
+| Admitted initialization, synchronous reset attempt or `end()` | Cleared, even if initialization or reset fails. |
 
 ### Configuration
 
@@ -342,7 +366,7 @@ stale-but-readable samples after errors or uncertain hardware configuration.
   On failure the status is `INVALID_PARAM` and `Status::detail` carries a
   `SettingsValidationReason` naming the first offending field in declaration
   order (`OSRS_T`, `OSRS_P`, `OSRS_H`, `FILTER`, `STANDBY`, `MODE`,
-  `SELECTION`). `begin()` and the apply paths propagate the same detail.
+  `SELECTION`). Initialization reports `INVALID_CONFIG` with the same detail.
 - `Status setMode(Mode mode)` - Select `SLEEP`, `FORCED`, or `NORMAL`
 - `Status setOversamplingT/P/H(Oversampling osrs)` - Configure temperature, pressure, or humidity oversampling
 - `Status setFilter(Filter filter)` - Configure the IIR filter coefficient through a safe sleep/config/restore sequence
@@ -376,8 +400,8 @@ The staged path is a whole-tuple apply: it always writes `config` (`0xF5`),
 history even for a mode-only change. The synchronous single-field setters are
 selective because they change one field: `setMode()` and `setOversamplingT/P()`
 write only `ctrl_meas`, `setOversamplingH()` writes `ctrl_hum` then `ctrl_meas`,
-and only `setFilter()`/`setStandby()` touch `config`. Use a setter when filter
-memory must be preserved.
+and only `setFilter()` and `setStandby()` write `config`. To preserve IIR
+history when changing mode or oversampling, use the corresponding setter.
 
 Every typed settings change first queues `ctrl_meas` sleep, then reads
 `0xF3..0xF4` in one callback to confirm both `status.measuring` is clear and
@@ -387,26 +411,23 @@ oversampling follows the Bosch latch rule: `setOversamplingH()` then writes
 then restore normal mode when required. If the post-sleep status check remains
 busy, later writes are skipped and `hardwareConfigDirty()` is set because
 hardware mode may no longer match the cache. A final `0xF2..0xF5` readback must
-match all driver-owned settings bits before the cache is committed. A mismatch
-returns `RESYNC_REQUIRED` without committing the cache, and packs the evidence
+match all driver-owned settings bits before the driver declares the hardware
+synchronized. A mismatch returns `RESYNC_REQUIRED` and packs the evidence
 into `Status::detail` as `0x00RREEAA` - register address in bits 16-23 (`0xF2`
 ctrl_hum, `0xF4` ctrl_meas, `0xF5` config), expected driver-owned bits in 8-15,
 actual driver-owned bits in 0-7. An idle device that ignored the sleep request
 also returns `RESYNC_REQUIRED` before further settings or calibration access;
 that mismatch compares only the `0xF4` mode bits against zero (SLEEP), using the
 same packed format. Both mismatch paths mark hardware state dirty. The first
-dirty-state error is retained in `hardwareConfigDirtyError()` until a complete
-successful resync. Successful typed configuration changes invalidate
-cached samples so callers cannot read a sample captured under old settings.
+dirty-state error stays in `hardwareConfigDirtyError()` and the settings
+snapshot until successful full configuration or teardown. A staged wait
+can report a provisional `BUSY`. The same job's terminal failure or
+cancellation replaces that provisional status.
 
-If a multi-register configuration sequence touches hardware and then fails, the
-driver sets `hardwareConfigDirty()` and preserves the original error in
-`hardwareConfigDirtyError()` and `SettingsSnapshot::hardwareConfigDirtyError`.
-The dirty flag is cleared only by a complete successful resync through
-`begin()`, `recover()`, `softReset()`, or the equivalent successful staged
-init/apply-config/resync/soft-reset job. `startRecoveryJob()` is the legacy name
-for non-reset resync; only `softReset()` or `startSoftResetJob()` intentionally
-writes the reset register.
+A verified staged apply can restore configuration synchronization. If
+calibration is invalid, use initialization, resync or reset to reload it
+before measuring. `startRecoveryJob()` is the legacy name for non-reset
+resync. Use `softReset()` or `startSoftResetJob()` for a deliberate reset.
 
 ### Probe, Begin, Recover, and Reset Diagnostics
 
@@ -418,7 +439,7 @@ timeouts, bus errors, data NACK, and generic I2C errors are preserved when the
 transport reports them.
 
 `probe()` is diagnostic-only. It uses raw I2C so it does not update health
-counters or clear an `OFFLINE` latch. It maps only definite address NACK to
+counters or change an `OFFLINE` state. It maps only definite address NACK to
 `DEVICE_NOT_FOUND`; other transport errors and chip-ID mismatch are returned
 unchanged.
 
@@ -446,12 +467,6 @@ Runtime reset/recover NVM readiness checks use health-tracked I2C, so a
 status-read transport failure can move the driver to `DEGRADED` or `OFFLINE`
 according to the configured failure threshold while preserving the root-cause
 `Status`.
-
-A failed synchronous `recover()` leaves any pre-existing cached sample
-unchanged. Successful synchronous `recover()` and any synchronous `softReset()`
-attempt invalidate cached raw and compensated samples. Staged config/resync
-completion instead advances the config generation, so a preserved last-good
-sample remains explicitly stale under its prior generation.
 
 ### Public I2C Transaction Shape
 
@@ -489,7 +504,7 @@ All transport callbacks are synchronous and individually bounded by
 | `tick()` | No I2C before eligibility. Normal mode uses one burst. Forced mode uses one status read and at most one burst per eligible tick |
 | Typed setters | Sleep/desired write, one idle-status read, only the needed settings writes, and one `0xF2..0xF5` readback |
 | `recover()` | Chip-ID read, sleep/idle transition, one NVM status read, calibration reload, and verified full settings resync |
-| `softReset()` | Reset write, one NVM status read, calibration reload, and verified settings resync |
+| `softReset()` | Reset write, one NVM status read, calibration reload, sleep/idle check and verified settings resync |
 
 Staged readiness is bounded twice: by wrap-safe chip-phase deadlines and by
 fixed counters. NVM readiness permits at most 255 status callbacks. Each
@@ -502,15 +517,18 @@ that must first reconcile an ambiguous prior trigger. These are library
 callback caps, not elapsed-time guarantees and not an application owner
 deadline; callback duration and owner scheduling cadence remain external.
 
-Sample numeric units are stable: `Measurement` returns degrees Celsius, Pascals,
+### Sample units and calibration
+
+`Measurement` returns degrees Celsius, Pascals,
 and percent RH; `CompensatedSample` returns `tempC_x100`, integer Pascals, and
-`humidityPct_x1024` (Q22.10). Skipped or invalid channels keep numeric fields at
-zero for compatibility, so callers must check `temperatureValid`,
+`humidityPct_x1024` (Q22.10). Skipped channels have zero in the compensated
+and floating-point outputs. Raw samples retain the register values.
+Always check `temperatureValid`,
 `pressureValid`, and `humidityValid` before using a channel. The raw Bosch
 skipped sentinels are exposed as `cmd::RAW_PRESSURE_SKIPPED`,
 `cmd::RAW_TEMPERATURE_SKIPPED`, and `cmd::RAW_HUMIDITY_SKIPPED`.
-Raw validity follows configured oversampling: the same numeric encoding remains
-a valid ADC result when its channel is enabled.
+Raw validity follows the oversampling at capture time. An enabled channel
+can produce the same numeric encoding as a skipped channel.
 
 Calibration coefficients are read from `0x88..0xA1` and `0xE1..0xE7` during
 `begin()`. `dig_T1` and `dig_P1` are unsigned 16-bit values; the other
@@ -531,11 +549,11 @@ memory, so the next sample seeds the filter again.
 - `Status readRegister(uint8_t reg, uint8_t& value)` - Read a single tracked register
 - `Status writeRegister(uint8_t reg, uint8_t value)` - Write a single tracked register
 
-A multi-register write is encoded as repeated register-address/value pairs,
-because the BME280 write protocol does not auto-increment the register pointer
-(datasheet section 6; reads do auto-increment). `writeRegisters(0xF2, buf, 3)`
-therefore transmits `F2 v0 F3 v1 F4 v2`, not `F2 v0 v1 v2`, and the register
-range must not wrap past `0xFF`.
+`writeRegisters()` accepts 1 to 16 values and rejects ranges that extend
+past `0xFF`. It sends register-address/value pairs because the BME280
+increments its address only on reads (Bosch section 6.2).
+For example, writing two values from `0xF4` sends `F4 v0 F5 v1`. The raw
+API does not check register permissions or enforce sleep and latch rules.
 
 Raw writes are diagnostic tools. Writes that overlap `ctrl_hum` (`0xF2`),
 `ctrl_meas` (`0xF4`), `config` (`0xF5`), or `reset` (`0xE0`) are health-tracked
@@ -561,14 +579,9 @@ job to restore synchronization after manual register edits.
 - `uint32_t totalFailures()` - Tracked failure count in the current health session
 - `uint32_t totalSuccess()` - Tracked success count in the current health session
 
-`begin()` starts a new health session and resets the tracked success/failure
-counters. Total success/failure counters saturate at `UINT32_MAX`, and
-consecutive failures saturate at `UINT8_MAX`; they do not wrap. `IN_PROGRESS`
-is treated as non-failure activity. In an initialized session, recovery/reset
-and staged resynchronization also record semantic chip-ID, calibration, NVM,
-and config-readiness failures even when the immediately preceding transport
-callback succeeded. Pre-`begin()` validation and transport setup errors do not
-transition the driver into `DEGRADED` or `OFFLINE`.
+Use the timestamp validity flags. Without a clock hook or an explicit
+tick or poll time, the corresponding value is zero and its flag is false.
+See **Health Monitoring** for counter and state transitions.
 
 ### Timing
 
@@ -578,14 +591,16 @@ transition the driver into `DEGRADED` or `OFFLINE`.
 - `Status humidityX1024ToMilliPercent(...)` - Checked Q22.10 percent to signed milli-percent conversion, rejecting input above 100%
 - `bool isBme280ChipId(uint8_t)` - Pure identity check for chip ID `0x60`
 - `uint32_t estimateMeasurementTimeUs()` - Exact Bosch maximum for current cached settings
-- `uint32_t estimateMeasurementTimeMs()` - Max measurement time for current oversampling
-- `uint32_t getStandbyTimeMs()` - Configured standby interval in ms
+- `uint32_t estimateMeasurementTimeMs()` - Rounded maximum plus the 1 ms scheduling margin
+- `uint32_t getStandbyTimeMs()` - Nominal standby rounded up to whole milliseconds
 - `uint32_t estimateNormalCycleMs()` - Full normal-mode cycle (measurement + standby)
 
-`Config::nvmReadyTimeoutMs` controls the visible NVM-ready deadline after POR or
-reset. The synchronous check performs one status-register transaction per call
-and returns `BUSY`, `TIMEOUT`, or the detailed transport error instead of hiding
-a tight polling loop.
+A synchronous NVM check reads status once. If `im_update` is still set,
+it returns `TIMEOUT` if the hook shows `nvmReadyTimeoutMs` has elapsed
+and `BUSY` otherwise. Without the hook the synchronous check cannot
+measure elapsed time. Staged polling uses the explicit poll clock.
+In `NVM_POLL`, schedule a poll with callback budget before the active
+deadline. Arriving exactly at the deadline returns `TIMEOUT` without a read.
 
 Measurement timing uses the Bosch oversampling multipliers `SKIP=0`, `X1=1`,
 `X2=2`, `X4=4`, `X8=8`, and `X16=16`:
@@ -600,32 +615,32 @@ estimateMeasurementTimeMs = ceil((t_meas_us + 1000 safety margin) / 1000)
 estimateNormalCycleMs = estimateMeasurementTimeMs + getStandbyTimeMs()
 ```
 
-The public timing accessors above report the configured nominal standby. The
-driver's internal normal-mode freshness budget uses a larger figure: the
-datasheet specifies standby time accuracy as typ +/-5% and max +/-25%, so the
-budget reserves the worst-case standby (for example 1250 ms for `MS_1000` and
-79 ms for `MS_62_5`). Every other term in that budget is already the Bosch
-maximum, so standby was the only untoleranced quantity.
+The normal-mode freshness wait uses two conversion estimates plus
+`ceil(1.25 × nominal standby)`, accounting for the maximum standby tolerance
+in Bosch table 1. This reserves 1250 ms for `MS_1000` and 79 ms for
+`MS_62_5`. `estimateNormalCycleMs()` describes one nominal cycle.
 
 ## Examples
 
-- `01_basic_bringup_cli/` - Arduino/PlatformIO bring-up and diagnostic CLI; not a production firmware template
-- `idf/basic/` - Native ESP-IDF bring-up and diagnostic CLI using `app_main`, `driver/i2c_master.h`, FreeRTOS timing, fixed command buffers, and the same user-facing CLI workflow as Arduino
-- Complete typed settings commands are available in both CLIs. `settings values` lists the accepted named/numeric grammar and channel constraints; `settings validate <mode> <t> <p> <h> <filter> <standby>` performs pure validation; `settings start ...` starts the zero-I2C staged apply; and `settings set ...` runs that bounded job to completion. The individual `mode`, `osrs`, `filter`, and `standby` commands accept the same names and numeric enum codes. These six fields are the complete I2C-mode `SensorSettings` surface. The address is an SDO hardware/config choice, and SPI three-wire mode is intentionally not a typed setting.
-- Setting and diagnostic parsers require complete tokens and exact command arity; malformed numbers, trailing text, and unsupported enum codes are rejected before a setting command performs I2C. `stress` and `stress_mix` accept bounded decimal counts from 1 through 100000.
-- The native ESP-IDF fixed-buffer frontend drains and rejects an entire overlong
-  input line as `Command too long`; it never executes a valid-looking prefix.
-- CLI register diagnostics include tracked `reg <addr>`, bounded single-transaction `dump`/`rregs <addr> <1..32>`, and diagnostic `wreg <addr> <val>`. Raw config/reset writes bypass typed helpers, mark dirty state, and require `recover()` or `begin()` after manual edits. Destructive raw writes are not part of default HIL automation.
-- Lifecycle/provenance diagnostics include zero-I2C `end`, zero-I2C `invalidate`, and cache-only `freshness [max_age_ms]`. Example-only `xfer_reset`, `xfer_stats`, and `xfer_assert <read> <write> <total>` expose saturating counts of validated transport callback attempts for deterministic HIL checks; they are not library APIs and do not themselves access I2C.
-- Other CLI diagnostics include `addr [0x76|0x77]`, `id`/`chipid`, `status`, `calib`, `force`, `normal on/off`, `reset`, `probe`, `recover`, `selftest`, `stress N`, and `stress_mix N`. `selftest` is a safe command smoke check with loose environment-dependent plausibility ranges; it is not factory calibration or hardware qualification.
-- No-argument settings queries read the chip registers and show the cached
-  internal value so divergence is visible. Mixed stress and self-test restore
-  and verify the complete pre-command sensor settings; a restoration failure is
-  a reported command failure, not a warning-only result.
+Both [Arduino](examples/01_basic_bringup_cli/main.cpp) and
+[ESP-IDF](examples/idf/basic/main/main.cpp) provide a diagnostic CLI.
+Use `help` for the full command list. Both frontends reject overlong
+lines and validate complete settings commands before touching I2C.
+
+| Task | Commands and behavior |
+|------|-----------------------|
+| Check a device | `addr [address]`, `probe`, `id`, `status` and `calib`. Select 0x76 or 0x77. SDO determines its physical address. |
+| Read samples | `force` or `normal on` and `normal off`. |
+| Inspect or change settings | `settings values` lists names, numeric codes and constraints. Use `mode`, `osrs`, `filter` or `standby` for individual settings. Queries show both chip and cached values. |
+| Validate or apply all settings | `settings validate <mode> <t> <p> <h> <filter> <standby>` performs no I2C. With the same arguments, `settings start` stages the update and `settings set` runs it to completion. |
+| Inspect registers | `reg <addr>` or `dump <addr> <1..32>` (alias `rregs`). Diagnostic `wreg <addr> <val>` bypasses the settings cache. Resynchronize after control or reset writes. |
+| Check lifecycle and freshness | `end`, `invalidate` and `freshness [max_age_ms]` use no I2C. Use `recover` for resync or `reset` for soft reset. |
+| Count transport attempts | `xfer_reset`, `xfer_stats` and `xfer_assert <read> <write> <total>` inspect or reset saturating example counters without accessing I2C. |
+| Exercise the device | `stress N` and `stress_mix N` accept 1 to 100000 cycles. Mixed stress and `selftest` restore and verify the original settings. `selftest` uses loose plausibility ranges and cannot establish accuracy. |
 
 ### Example Helpers (`examples/common/`)
 
-Not part of the library. These simulate project-level glue and keep examples self-contained:
+The Arduino example supplies these helpers outside the library API.
 
 | File | Purpose |
 |------|---------|
@@ -636,23 +651,6 @@ Not part of the library. These simulate project-level glue and keep examples sel
 | `I2cScanner.h` | I2C bus scanner with table output |
 | `CliStyle.h` | Shared ANSI colors and CLI formatting helpers |
 | `HealthView.h` | Compact health status display |
-
-## Behavioral Contracts
-
-1. Threading model: single-threaded by default; not thread-safe.
-2. Timing model: `pollJob(nowMs, ...)` and `tick(nowMs)` use the supplied time for chip phases and health events during that call. Synchronous scheduling uses `Config::nowMs`; all sources must share one monotonic timebase.
-3. Resource ownership: bus, pins, and timeout policy remain application-owned via `Config`.
-4. Memory behavior: no heap allocation in steady-state library operation.
-5. Error handling: all fallible APIs return `Status`; no exceptions and no silent failures.
-6. Health behavior: `OFFLINE` is an observational threshold state, not an admission gate. Explicit owner-directed operations may touch I2C; a tracked success returns health to `READY`. `probe()` remains raw diagnostic I2C and does not itself clear `OFFLINE`.
-7. `requestMeasurement()` returns `INVALID_CONFIG` without `Config::nowMs`. Both `begin()` and staged forced jobs work without the hook. Staged timing uses the explicit poll timestamp.
-8. Multi-register configuration failures and successful diagnostic raw writes to config/control/reset registers set `hardwareConfigDirty()` and expose the dirty-state cause in `hardwareConfigDirtyError()` and `SettingsSnapshot`.
-9. Driver instances are not thread-safe and public APIs are not ISR-safe. Shared-bus users must serialize access externally.
-10. Typed setters first queue sleep without a status pre-read. The single post-sleep `0xF3..0xF4` read checks both `measuring` and mode; a busy or non-SLEEP device prevents later settings writes and sets dirty state.
-11. `probe()` is diagnostic-only and preserves timeout, bus, data-NACK, and generic I2C errors. `DEVICE_NOT_FOUND` is reserved for definite address NACK.
-12. A running staged job exclusively owns hardware access. Cancellation is zero-I2C and its terminal result must be retrieved once before later hardware work.
-13. Synchronous reset/resync NVM readiness checks perform one status read and return visible `BUSY`, `TIMEOUT`, or the original transport error. Bounded repeated NVM polling belongs to staged jobs advanced by `pollJob()`.
-14. Health timestamp values are meaningful only when `lastOkTimeValid()` / `lastErrorTimeValid()` (or the snapshot flags) are true.
 
 ## Migration From v2.1.0 To v2.2.0
 
@@ -687,10 +685,12 @@ apply when upgrading from any `1.7.x` release.
 
 ## Validation
 
-The repository's Arduino example environments exact-pin pioarduino
+The Arduino example environments pin pioarduino
 `platform-espressif32` `55.03.311`, which supplies Arduino-ESP32 `3.3.11` and
-ESP-IDF `5.5.5`. This pin keeps repository builds reproducible; consuming
-applications continue to select and own their platform version.
+ESP-IDF `5.5.5`. The native ESP-IDF CI builds use `v5.3.2`. Consumers
+choose their own platform version. Run the following commands from the
+repository root. The local gate includes Python compilation and HIL plan
+checks in addition to the automated CI jobs.
 
 ```text
 python tools/check_core_timing_guard.py
@@ -718,9 +718,9 @@ wrapper so the current user's VS Code-managed Core is selected:
 .\scripts\pio.cmd pkg pack
 ```
 
-The `native_sanitized` environment is a Linux/CI gate. It may also work with a
-local compiler that provides ASan and UBSan runtimes, but common Windows MinGW
-packages do not ship the required `libasan`/`libubsan` libraries.
+On Linux, use `pio` in place of `.\scripts\pio.cmd` and run
+`pio test -e native_sanitized` as in CI. The sanitizer build needs ASan and
+UBSan runtimes that common Windows MinGW packages lack.
 
 Then validate the generated archive and final diff:
 
@@ -753,44 +753,22 @@ idf.py -C examples/idf/basic set-target esp32s2
 idf.py -C examples/idf/basic build
 ```
 
-Local Doxygen generation requires `doxygen` on `PATH`. CI installs Doxygen and
-generates the HTML docs as a smoke check:
-
-```bash
-doxygen Doxyfile
-```
-
-Generated docs under `docs/doxygen/` are local artifacts and are not committed.
+Doxygen writes local HTML to `docs/doxygen/`. The HIL dry runs check plans
+without communicating with hardware. Follow the [hardware validation procedure](docs/HARDWARE_VALIDATION.md)
+for physical runs, artifact retention and qualification limits.
 
 ## Documentation
 
-- `CHANGELOG.md` - full release history
-- `AGENTS.md` - repository engineering rules for future changes
-- `CONTRIBUTING.md` - contribution workflow
-- `docs/README.md` - maintained documentation map
-- `docs/IDF_PORT.md` - ESP-IDF portability guidance
-- `docs/BME280_Register_Reference.md` - register reference and bitfield notes
-- `docs/PRODUCTION_SHARED_BUS_GUIDE.md` - production shared-bus integration guidance
-- `docs/HARDWARE_VALIDATION.md` - consolidated HIL procedure, evidence schema,
-  current status, and qualification boundary
-- `docs/MIGRATION_3X.md` - active backlog for deliberate 3.x breaking changes
-- `docs/BME280_datasheet.pdf` - Bosch datasheet copy used for verification
+- [Documentation index](docs/README.md)
+- [Register and timing reference](docs/BME280_Register_Reference.md)
+- [Native ESP-IDF integration](docs/IDF_PORT.md)
+- [Production shared-bus guide](docs/PRODUCTION_SHARED_BUS_GUIDE.md)
+- [Changelog](CHANGELOG.md)
 
-The `2.2.0` changelog entry records configuration/readiness corrections,
-validation and example hardening, current HIL evidence, and documentation
-cleanup. The `v2.2.0` tag identifies the exact release commit; `2.0.0` remains
-the baseline for the current major transport contract.
-
-## Known Limitations
-
-- The retained ESP32-S2 and current ESP32-S3 Arduino HIL are functional
-  evidence, not claims of electrical, environmental, or every-target hardware
-  qualification. Those activities are outside the current acceptance scope.
-- The shipped examples are diagnostic bring-up CLIs. Production shared-bus firmware should follow `docs/PRODUCTION_SHARED_BUS_GUIDE.md` and add application-owned locking, scheduling, timeout, and recovery policy around the injected transport.
-- Generated Doxygen HTML, dry-run HIL plans, derived HIL reports, PlatformIO
-  build output, and package tarballs are disposable local artifacts. Retain the
-  raw transcript and ledger entry for functional evidence; preserve the full
-  manifest-backed artifact set before making a formal qualification claim.
+The examples are diagnostic CLIs. Production firmware must supply bus
+locking, deadlines, scheduling and recovery policy. The source repository
+also includes `CONTRIBUTING.md`, `AGENTS.md` and the `docs/MIGRATION_3X.md`
+backlog for future breaking changes.
 
 ## License
 

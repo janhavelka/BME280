@@ -8,7 +8,25 @@ margin, wiring, pull-ups, humidity handling, shared-bus behavior, protected
 fault recovery, or long-term stability. Record `NOT RUN` or `unknown` when the
 corresponding physical evidence is absent.
 
-## Current Validation Status
+## Hardware Evidence by Revision
+
+The recorded Arduino runs exercised a BME280 at `0x76`. All finished in
+sleep mode with clean configuration, idle status bits and zero consecutive
+failures. The results apply to the revisions below. Later driver changes,
+including the revised measurement timing, have no recorded hardware run here.
+
+| Target | Source | Recorded result | Scope |
+| --- | --- | --- | --- |
+| ESP32-S3, TunnelMonitor HW2.1 | Clean `0c83e03` | FUNCTIONAL SERIAL PASS / OPERATOR REVIEW REQUIRED | 3,736 classified rows, 1,742.234 seconds of active soak, zero FAIL/TIMEOUT or reconnects |
+| ESP32-S2-Saola-1, expanded CLI | Two dirty builds based on `f87b80a` | FUNCTIONAL SERIAL PASS / OPERATOR REVIEW REQUIRED | 7,115 rows, 3,642.719 seconds of active soak, then a 271-row follow-up on rebuilt firmware. Neither run had a FAIL, TIMEOUT or serial exception. |
+| ESP32-S2 | Clean `dc5df8e` | FUNCTIONAL SERIAL PASS / OPERATOR REVIEW REQUIRED | 6,979 rows, 3,545.5 seconds of active soak, zero FAIL/TIMEOUT |
+
+These runs leave ESP-IDF hardware operation, a device strapped to `0x77`,
+calibrated accuracy, electrical margins, shared-bus behavior and physical
+fault injection unverified. Native tests exercise faults at the transport
+callback boundary.
+
+### ESP32-S3 Arduino, 2026-09-12
 
 On 2026-09-12, clean source commit
 `0c83e030f25c244dc5c5f4fb3d52af31bbc74381` completed positive-device
@@ -22,93 +40,48 @@ serial interruptions. Final cleanup proved sleep mode, `measuring=0`,
 `im_update=0`, clean hardware configuration, `READY`, and zero consecutive
 failures.
 
-The `v2.2.0` driver and example implementations are unchanged from that tested
-source except for generated version metadata. Release documentation and
-metadata changes do not alter the exercised runtime paths.
+The `v2.2.0` tag has the same driver and example sources as that commit
+apart from generated version metadata.
 
 A separate opt-in raw `ctrl_meas` write and explicit resynchronization passed,
 including final safe-state cleanup. A targeted check selected the absent
 `0x77` address, observed the expected short transfer and uninitialized state,
 then returned to `0x76`, re-read chip ID `0x60` and a valid three-channel
 sample, and finished `READY` with zero consecutive failures. The board's exact
-saved production image was subsequently restored and verified; its product
+saved production image was subsequently restored and verified. Its product
 firmware reported the environmental device present and healthy through a
 124.234-second smoke check.
 
 The result remains `OPERATOR_REVIEW_REQUIRED` because no calibrated reference,
 recorded module marking, measured rail, pull-up characterization, physical
-disconnect fixture, oscilloscope, or logic analyzer was available. It is
-positive functional and stress evidence for this ESP32-S3 board, not an
-environmental-accuracy or electrical qualification claim. The complete
-manifest-backed artifacts are retained in the consuming firmware repository.
+disconnect fixture, oscilloscope, or logic analyzer was available. The
+consuming firmware repository holds the manifest and artifacts for this run.
 
-The flashed expanded-CLI dirty-tree snapshot completed a physical Arduino HIL
-campaign on an ESP32-S2 at address `0x76`. Run `i2c_20260804_155442` recorded
-3,642.719 seconds (60m42.719s) of accepted active soak with no serial
-interruption. Its 7,115 classified rows contained no `FAIL` or `TIMEOUT`; final
-cleanup proved sleep mode, clean hardware configuration, idle status bits, and
-zero consecutive failures. Its manifest-backed package was verified at
-generation time; per the retention policy in `README.md`, only the raw
-transcript `../hil_logs/i2c_20260804_155442/serial_transcript.txt` is retained.
+### ESP32-S2 Arduino transcripts
 
-A follow-up run `i2c_20260804_171428` re-ran the complete gate on the rebuilt
-and reflashed Arduino snapshot: 271 rows, zero `FAIL`, zero `TIMEOUT`, zero
-serial exceptions, exact strict-usage/help evidence, and all five final-cleanup
-rows passing. Its raw transcript is retained on the same terms.
+This repository retains the three raw transcripts below. Their `RESULT`
+lines precede the runner's final classification. A reset that initially
+logged `UNKNOWN` can become `PASS_WITH_RESET_BUSY_RECOVERED` once the
+following commands confirm recovery. A dirty build changes the `version`
+row from `PASS` to `REVIEW_REQUIRED`. The two August 4 builds therefore
+cannot establish the exact source of a flashed release.
 
-The firmware reported library version `2.0.0`, source commit
-`f87b80aeb97fb6a775d063ad3e97638caf315925`, and a dirty working tree. Therefore
-the correct runner verdict is `OPERATOR_REVIEW_REQUIRED`: this is strong
-flashed dirty-tree snapshot functional evidence, but not an immutable-source
-release claim or formal hardware qualification. Electrical values, calibrated
-environmental reference data, physical fault injection, additional hardware
-targets, and operator qualification sign-off are outside the release acceptance
-scope and are not claimed.
-
-The `2.1.0` driver implementation and public contracts, excluding generated
-version metadata, are byte-identical to the clean-source HIL commit `dc5df8e`.
-Later release changes affect examples, tests, validation tooling,
-documentation, and metadata rather than driver behavior. Native tests inject
-every terminal transport error, short transfers, partial configuration
-failures, health degradation, and recovery outcomes at the callback boundary.
-This software fault-path coverage is distinct from physical electrical fault
-injection.
-
-A separate clean-source ESP32-S2/Arduino run against commit
-`dc5df8e6735bd21f52dea3e5ae7dcf54ec2b498d` is retained at
-`../hil_logs/i2c_20260803_144215/serial_transcript.txt`. The retained set is
-exactly three runs: the clean-source campaign, the expanded long campaign, and
-its post-correction flashed gate. Superseded and interrupted development
-snapshots are not current evidence and are not retained.
-
-| Target or condition | Current status | Evidence boundary |
-| --- | --- | --- |
-| ESP32-S2, Arduino/PlatformIO, address `0x76` | FUNCTIONAL SERIAL PASS / OPERATOR REVIEW REQUIRED | Clean source commit `dc5df8e`; 61-minute COM10 campaign; raw transcript retained. No calibrated accuracy or complete electrical qualification claim. |
-| ESP32-S2, Arduino/PlatformIO, expanded `2.1.0` development CLI | FUNCTIONAL SERIAL PASS / OPERATOR REVIEW REQUIRED | Dirty-tree run `i2c_20260804_155442`: 60m42.719s active soak, 7,115 rows, zero FAIL/TIMEOUT, no reconnect. Exact final flashed CLI follow-up `i2c_20260804_171428`: 271 rows, zero FAIL/TIMEOUT, final safe state proved. Dirty provenance and incomplete physical metadata prevent an immutable-release qualification claim. |
-| ESP32-S3, Arduino/PlatformIO, TunnelMonitor HW2.1, address `0x76` | FUNCTIONAL SERIAL PASS / OPERATOR REVIEW REQUIRED | Clean source `0c83e03`; 1,742.234-second active soak, 3,736 classified rows, zero FAIL/TIMEOUT, zero reconnect, destructive resync and wrong-address recovery passed. No calibrated accuracy or electrical qualification claim. |
-
-Other MCU/framework combinations, address straps, electrical fault campaigns,
-shared-bus systems, logic-analyzer captures, and calibrated environmental
-comparisons are not release requirements and are not claimed by this ledger.
-
-### Current Expanded-CLI Run: `i2c_20260804_155442`
+#### Expanded CLI campaign `i2c_20260804_155442`
 
 - Target: ESP32-S2-Saola-1, Arduino/PlatformIO, COM10 at 115200 baud,
   BME280 address `0x76`, SDA GPIO8, SCL GPIO9, and reported 400 kHz bus speed.
 - Provenance: branch `main`, source commit
   `f87b80aeb97fb6a775d063ad3e97638caf315925`, library version `2.0.0`, dirty
-  working tree, and firmware build time `2026-08-04 15:48:37`. Host provenance
-  did not change during the run.
+  working tree, library build `2026-08-04 15:48:37` and example firmware
+  build `15:48:40`. Host provenance did not change during the run.
 - Evidence: retained raw transcript at
-  `../hil_logs/i2c_20260804_155442/serial_transcript.txt`; the derived package
-  was verified at generation time and then discarded per the retention policy.
+  [serial_transcript.txt](https://github.com/janhavelka/BME280/blob/main/hil_logs/i2c_20260804_155442/serial_transcript.txt).
+  The derived package was verified at generation time and then discarded.
   The transcript is 5,231,872 bytes and 118,318 newline-delimited lines,
   SHA-256
-  `b3a196590b81fed1b7331edef1118a2dbfd4cd95c44d33932110f082712dfd8c`;
-  all ten manifest artifact hashes were independently rechecked after
-  generation. Its run-time runner hash was checked before the later
-  strict-expectation-only runner change; the final-gate runner hash is matched
-  by the follow-up gate below.
+  `b3a196590b81fed1b7331edef1118a2dbfd4cd95c44d33932110f082712dfd8c`.
+  All ten artifact hashes and the runner hash were checked before the
+  stricter command expectations used for the follow-up.
 - Runtime: the duration phase accepted 3,642.719 seconds of uninterrupted
   active soak from 15:56:39 to 16:57:21, completing 1,213 full safe cycles. It
   conservatively stopped with 57.281 seconds remaining because the next
@@ -128,14 +101,12 @@ comparisons are not release requirements and are not claimed by this ledger.
 - Final cleanup: `normal off`, `recover`, `cfg`, `status`, and `drv` all passed.
   The final device was in sleep mode with `measuring=0`, `im_update=0`, clean
   hardware configuration, and zero consecutive failures.
-- Evidence boundary: samples were valid and plausible but were not compared
-  against a calibrated reference. Electrical qualification and additional
-  target/application campaigns are outside this release scope.
 
-### Final Flashed Follow-up: `i2c_20260804_171428`
+#### Rebuilt CLI follow-up `i2c_20260804_171428`
 
-- The follow-up firmware build reported `2026-08-04 17:11:23`, library
-  version `2.0.0`, commit `f87b80a`, and dirty worktree provenance.
+- The same board ran a rebuilt and reflashed CLI. It reported library build
+  `2026-08-04 17:11:23`, example firmware build `17:11:25`, library version
+  `2.0.0`, commit `f87b80a` and a dirty worktree.
 - The comprehensive fixed gate included the exhaustive setting matrix, strict
   invalid input, benchmarks, staged jobs, lifecycle/register/callback checks,
   and ten normal-mode reads. Results were 247 `PASS`, 22
@@ -146,21 +117,24 @@ comparisons are not release requirements and are not claimed by this ledger.
   `help` listed every accepted standby alias with its required `ms` suffix.
   Final `normal off`, `recover`, `cfg`, `status`, and `drv` rows all passed.
 - Evidence: retained raw transcript at
-  `../hil_logs/i2c_20260804_171428/serial_transcript.txt`, 104,316 bytes and
-  2,755 lines, SHA-256
+  [serial_transcript.txt](https://github.com/janhavelka/BME280/blob/main/hil_logs/i2c_20260804_171428/serial_transcript.txt),
+  104,316 bytes and 2,755 lines, SHA-256
   `f5ffdb707ee4c46fcbf1fd5ef136addc6a8fd306929f7cbf4de62860841ae192`.
   At generation time all ten artifact hashes and the runner-script hash matched
   its manifest; the derived package was then discarded per the retention
   policy.
 
-### Retained ESP32-S2 Run: `i2c_20260803_144215`
+#### Clean-source campaign `i2c_20260803_144215`
 
 - Target: ESP32-S2, Arduino/PlatformIO, COM10 at 115200 baud, BME280 address
   `0x76`, reported SDA GPIO8, SCL GPIO9, and 400 kHz.
 - Provenance: branch `main`, clean source commit
-  `dc5df8e6735bd21f52dea3e5ae7dcf54ec2b498d`, library version `2.0.0`, and
-  firmware build time `2026-08-03 14:39:57`.
-- Raw artifact: 5,048,514 bytes, 105,839 lines, SHA-256
+  `dc5df8e6735bd21f52dea3e5ae7dcf54ec2b498d`, library version `2.0.0`,
+  library build `2026-08-03 14:39:55` and example firmware build `14:39:57`.
+  The `v2.1.0` tag has the same driver and public headers apart from
+  generated version metadata.
+- [Raw transcript](https://github.com/janhavelka/BME280/blob/main/hil_logs/i2c_20260803_144215/serial_transcript.txt)
+  with 5,048,514 bytes, 114,264 lines, SHA-256
   `7b858255bfc5053e18c224f3d14621e18b3db21ed1cfef16d92f727f4ba55415`;
   repository attributes disable text normalization for retained transcripts.
 - Runtime: 3,677.9 seconds for the full campaign, including a 3,545.5-second
@@ -176,9 +150,6 @@ comparisons are not release requirements and are not claimed by this ledger.
   valid. This separately observed follow-up has no retained transcript, so it
   is an adapter diagnostic only, not qualification evidence or address-`0x77`
   device validation.
-- Evidence boundary: observed values were plausible, but no calibrated
-  reference instrument was recorded. Electrical qualification and additional
-  target/application campaigns are outside this release scope.
 
 ## HIL Procedure
 
@@ -191,8 +162,8 @@ comparisons are not release requirements and are not claimed by this ledger.
    a successful I2C exchange.
 3. Build and flash the diagnostic CLI that matches the connected target.
 4. Run the parser unit suite and a dry run.
-5. Run the serial plan with setup metadata and `--include-job-api` for the
-   staged v2 API.
+5. Close any serial monitor so the runner can open the port. Run the serial
+   plan with setup metadata and `--include-job-api` for staged jobs.
 6. Review `summary.md`, `results.csv`, `operator_checklist.md`, the transcript,
    and manual reference/fault evidence together.
 7. Retain the raw `serial_transcript.txt` and record the provenance, result,
@@ -210,23 +181,20 @@ Install `pyserial` only for a real serial run:
 python -m pip install pyserial
 ```
 
-Build and upload the Arduino examples:
+For Arduino, substitute the connected port for `<PORT>` and run only the
+command for your board. The upload target builds the firmware first.
 
 ```powershell
-.\scripts\pio.cmd run -e esp32s3dev
-.\scripts\pio.cmd run -e esp32s2dev
 .\scripts\pio.cmd run -e esp32s3dev -t upload --upload-port <PORT>
 .\scripts\pio.cmd run -e esp32s2dev -t upload --upload-port <PORT>
 ```
 
-Build or flash the native ESP-IDF example when `idf.py` is installed:
+For native ESP-IDF, run the target selection and build commands for the
+connected board only from the [validation guide](../README.md#validation).
+Then replace `<PORT>` with its port and flash that build.
 
 ```bash
-idf.py -C examples/idf/basic set-target esp32s3
-idf.py -C examples/idf/basic build
-idf.py -C examples/idf/basic set-target esp32s2
-idf.py -C examples/idf/basic build
-idf.py -C examples/idf/basic -p <PORT> flash monitor
+idf.py -C examples/idf/basic -p <PORT> flash
 ```
 
 Verify the runner before hardware access:
@@ -239,7 +207,9 @@ python tools/run_i2c_hil.py --dry-run --include-job-api `
   --out .pio/hil_dry_runs
 ```
 
-Example evidence run (PowerShell line continuation shown):
+The following PowerShell example uses an ESP32-S2 Arduino setup. Replace the
+port, build, wiring and measurement fields with your own observations. Use
+`unknown` for any unverified field.
 
 ```powershell
 python tools/run_i2c_hil.py `
@@ -264,14 +234,14 @@ BME280.
 The default plan deliberately includes environmental plausibility rows that
 require human review. Consequently, its final verdict is normally
 `OPERATOR_REVIEW_REQUIRED` even when every deterministic serial check passes.
-`--fail-on-review` is the honest automation gate for that plan. `--require-pass`
-is useful only for a custom plan containing no operator-review rows; it is not a
-complete production-release gate.
+Both `--fail-on-review` and `--require-pass` return exit code 3 for this verdict
+or for an `INCOMPLETE` dry run. A `FAIL` verdict returns 1 with or without these
+options. Check the verdict and review the evidence before signing off.
 
 ## Default Command Sequence
 
-This guarded sequence must match `tools/run_i2c_hil.py` for address `0x76`.
-With `--address 0x77`, only the `addr` command changes.
+This sequence matches the default plan from `tools/run_i2c_hil.py` before
+final cleanup. With `--address 0x77`, only the `addr` command changes.
 
 <!-- HIL_DEFAULT_SEQUENCE_START -->
 ```text
@@ -461,8 +431,8 @@ operator qualification decision, not part of the serial classifier.
   follow-up evidence proved complete recovery.
 - `OPERATOR_CHECK_REQUIRED`: serial output matched, but a human must evaluate
   environmental or bench evidence.
-- `REVIEW_REQUIRED`: output was captured but was not deterministically
-  classified.
+- `REVIEW_REQUIRED` covers missing or inconclusive output, uncertain build
+  provenance and recovered serial interruptions.
 - `SERIAL_OK_OR_REVIEW`: serial output exists but expected tokens are missing.
 - `UNKNOWN`: bounded but incomplete hardware state was observed.
 - `FAIL` / `TIMEOUT`: a failure token was observed or a command exceeded its

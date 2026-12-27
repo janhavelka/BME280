@@ -7,13 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Added native coverage for normal-mode capture during a later conversion
+  and staged forced measurements with delayed writes, zero callback budgets,
+  cancellation, clock rollover and stuck sensors.
+
 ### Changed
 
-- Stop recompiling the Arduino framework on every PlatformIO build:
-  `generate_version.py` also runs as a `post:` script and adds the build time
-  and commit to project sources only. Without the `post:` entry it warns and
-  keeps the old global defines.
-- Unified author, copyright and contact metadata: THYMOS Solution s.r.o., Jan Havelka, info@thymos.cz.
+- PlatformIO now applies build timestamps and commit IDs to project sources
+  through the `post:` version script, avoiding unnecessary framework rebuilds.
+  A configuration without that step retains the previous behavior and warns.
+- Unified author, copyright and contact metadata for THYMOS Solution s.r.o.
+  and Jan Havelka (info@thymos.cz).
+- The Arduino quick start now requests and prints a sample. Updated the
+  timing, cache lifetime, ESP-IDF and shared-bus guidance and tied hardware
+  evidence to the revisions that were tested.
 
 ### Fixed
 
@@ -22,6 +31,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Staged forced measurements now start the conversion wait on the first
   poll after the trigger write, keeping bus latency out of the readiness
   grace period. Poll again promptly to minimize added latency.
+
+### Removed
+
+- Removed duplicate register checks and reset logic, unused native test
+  state and redundant Arduino stress-test initialization. The 2.x API and
+  compatibility aliases remain available.
+- Removed the completed measurement timing prompt and resolved audit report.
 
 ## [2.2.0] - 2026-09-12
 
@@ -584,7 +600,8 @@ for all changes accumulated since `v1.5.0`.
 - Forced mode is now treated as an on-demand policy: `begin()` and `setMode(FORCED)` leave the hardware in sleep until `requestMeasurement()` triggers a conversion.
 - Normal-mode `requestMeasurement()` now waits one estimated normal cycle before `tick()` reads data registers, avoiding stale immediate samples.
 - README API docs now include measurement, configuration, calibration, status, and oversampling constraints.
-- Reference documentation now uses human-readable vendor PDF names and separates compact chip notes from full PDF extractions under `docs/extracted-md/` and `docs/pdf-extracted-md/`.
+- Renamed vendor PDFs and separated chip notes from full PDF extractions.
+  The generated extractions were later removed.
 - Health behavior is now standardized on latched `OFFLINE`: normal public I2C operations return `BUSY` with `Driver is offline; call recover()` and do not touch I2C until `recover()` succeeds.
 
 ### Fixed

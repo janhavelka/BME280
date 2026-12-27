@@ -1,13 +1,9 @@
 # BME280 Production Shared-Bus Guide
 
-This guide describes a production integration shape for applications that share
-one I2C bus between a BME280 and other devices. It is architecture guidance, not
-hardware validation evidence and not a replacement for the diagnostic examples.
-
-The BME280 core driver is framework-neutral and non-owning. It does not create
-or reset an I2C bus, configure pins, own a mutex, call platform logging APIs, or
-run a task. The application owns those policies and injects bounded callbacks
-through `BME280::Config`.
+Use one bus manager for all devices and serialize access to each BME280
+instance. The driver receives bounded callbacks through `BME280::Config`.
+The code below illustrates the owner task. Supply the bus handles, mutex,
+deadline, scheduling and publication helpers from your application.
 
 ## Ownership Model
 
@@ -36,7 +32,7 @@ Driver-owned state:
 Do not call BME280 public APIs from an ISR. An ISR should notify a task, set an
 atomic flag, or enqueue work that a task handles later.
 
-## Recommended Shape
+## Owner task
 
 Prefer a single BME280 owner task when the application has multiple tasks:
 
@@ -82,7 +78,7 @@ BME280::TransportResult bmeWrite(uint8_t addr,
                                  uint32_t timeoutMs,
                                  void* user) {
   auto* ctx = static_cast<BusContext*>(user);
-  if (ctx == nullptr || data == nullptr || len == 0) {
+  if (ctx == nullptr || ctx->busMutex == nullptr || data == nullptr || len == 0) {
     return BME280::TransportResult::Error(BME280::TransportErr::OTHER, -1);
   }
 
@@ -115,8 +111,8 @@ BME280::TransportResult bmeWriteRead(uint8_t addr,
                                      uint32_t timeoutMs,
                                      void* user) {
   auto* ctx = static_cast<BusContext*>(user);
-  if (ctx == nullptr || txData == nullptr || rxData == nullptr ||
-      txLen == 0 || rxLen == 0) {
+  if (ctx == nullptr || ctx->busMutex == nullptr || txData == nullptr ||
+      rxData == nullptr || txLen == 0 || rxLen == 0) {
     return BME280::TransportResult::Error(BME280::TransportErr::OTHER, -2);
   }
 
@@ -141,16 +137,16 @@ BME280::TransportResult bmeWriteRead(uint8_t addr,
 }
 ```
 
-The callback timeout is one end-to-end budget for lock acquisition plus the
-physical transfer. Do not give each phase the original timeout independently;
-that can double the documented blocking bound. The callback may lock the shared
-bus for the actual I2C transaction, but it does not make the BME280 driver
-instance thread-safe by itself. Serialize public driver calls with a driver
-mutex or by routing them through one owner task.
+Lock acquisition and transfer share a single timeout. `clampTimeout()` takes
+the smaller of the two limits. For a strict end-to-end deadline, also cap it
+at the remaining owner time. A zero lock budget must return immediately.
+Release the bus mutex on every return path. Serialize driver calls separately
+with a driver mutex or by routing them through one owner task.
 
-Return `TransportResult::Complete()` only with the exact physical byte counts.
-An `OK` result with shorter counts becomes `Err::I2C_SHORT_TRANSFER` in the
-core. Preserve precise terminal transport errors when the platform proves them:
+Pass the actual byte counts to `TransportResult::Complete()`. In particular,
+`mapI2cResult()` must use the counts reported by the controller when available.
+If either count differs from the requested length, the core maps an `OK`
+result to `Err::I2C_SHORT_TRANSFER`. Preserve distinguishable transport errors.
 
 - definite address NACK: `TransportErr::NACK_ADDRESS`;
 - definite data NACK: `TransportErr::NACK_DATA`;
@@ -158,14 +154,15 @@ core. Preserve precise terminal transport errors when the platform proves them:
 - bus/arbitration fault: `TransportErr::BUS`;
 - phase-ambiguous NACK or another platform failure: `TransportErr::OTHER`.
 
-The driver maps those results to canonical `Status` codes and retains the
-adapter numeric diagnostic in `Status::detail`. Only a definite address NACK
-can become optional `DEVICE_NOT_FOUND` at an identity/presence boundary.
+The driver retains the adapter diagnostic in `Status::detail`. A definite
+address NACK maps to `DEVICE_NOT_FOUND` during synchronous `begin()`,
+`probe()` or the initial chip-ID read of a staged init. Other transfers
+report `I2C_NACK_ADDR` for the same transport error.
 
 ## Cooperative Driver Initialization
 
 ```cpp
-static BusContext busCtx = {/* bus, mutex, maxTimeoutMs */};
+static BusContext busCtx{sharedBus, &sharedBusMutex, 50};
 static BME280::BME280 bme;
 
 BME280::Config makeBme280Config() {
@@ -197,6 +194,9 @@ struct ActiveBmeJob {
 ActiveBmeJob activeBme;
 
 BME280::Status startBme280Init(uint64_t ownerDeadlineMs) {
+  if (appMonotonicMs64() >= ownerDeadlineMs) {
+    return BME280::Status::Error(BME280::Err::DEADLINE_EXPIRED);
+  }
   BME280::Status st = bme.startInitJob(makeBme280Config());
   if (st.inProgress()) {
     activeBme = {true, bme.jobId(), ownerDeadlineMs};
@@ -205,17 +205,31 @@ BME280::Status startBme280Init(uint64_t ownerDeadlineMs) {
 }
 ```
 
-The owner advances the job once per scheduling opportunity and captures the
-result from that exact call:
+Use one monotonic clock for the application's 64-bit deadline and the
+driver's 32-bit timestamp. The owner advances an active job once per
+scheduling opportunity.
+
+When a poll returns in `NVM_POLL`, give the next poll at least one
+callback **before** the active deadline. The driver checks for timeout
+before reading status. With a one-callback budget the idle check can
+consume the entire poll and start the NVM deadline from that poll's
+entry time. Allow for the transfer, bus contention and scheduling delay
+when choosing `nvmReadyTimeoutMs`. A 10 ms polling period can exhaust
+the default 10 ms timeout before the first NVM read.
 
 ```cpp
-void pollBmeJob(uint32_t nowLow32, uint64_t nowMs) {
+void pollBmeJob(uint64_t nowMs) {
+  if (!activeBme.active) {
+    return;
+  }
+  const uint32_t nowLow32 = static_cast<uint32_t>(nowMs);
   BME280::JobPollResult result;
 
-  if (activeBme.active && nowMs >= activeBme.ownerDeadlineMs) {
+  if (nowMs >= activeBme.ownerDeadlineMs) {
     BME280::Status cancelled =
         bme.cancelJob(BME280::CancelReason::DEADLINE_EXPIRED); // zero I2C
-    if (!cancelled.ok() && cancelled.code != BME280::Err::DEADLINE_EXPIRED) {
+    if (cancelled.code != BME280::Err::DEADLINE_EXPIRED) {
+      activeBme = {};
       publishBmeFault(cancelled);
       return;
     }
@@ -224,20 +238,25 @@ void pollBmeJob(uint32_t nowLow32, uint64_t nowMs) {
     result = bme.pollJob(nowLow32, 1); // at most one transport callback
   }
 
-  if (result.jobId == 0) {
-    return;
-  }
   if (result.jobId != activeBme.jobId) {
+    activeBme = {};
     publishBmeIdentityFault(result.jobId);
     return;
   }
 
+  if (result.state == BME280::JobState::RUNNING ||
+      result.state == BME280::JobState::WAITING) {
+    return;
+  }
+  const uint64_t deadline = activeBme.ownerDeadlineMs;
+  activeBme = {};
   switch (result.state) {
-    case BME280::JobState::RUNNING:
-    case BME280::JobState::WAITING:
-      return;
     case BME280::JobState::DONE:
-      publishBmeJobSuccess(result);
+      if (appMonotonicMs64() >= deadline) {
+        publishBmeFault(BME280::Status::Error(BME280::Err::DEADLINE_EXPIRED));
+      } else {
+        publishBmeJobSuccess(result);
+      }
       break;
     case BME280::JobState::FAILED:
     case BME280::JobState::CANCELLED:
@@ -248,17 +267,19 @@ void pollBmeJob(uint32_t nowLow32, uint64_t nowMs) {
       publishBmeIdentityFault(result.jobId);
       return;
   }
-  activeBme = {};
 }
 ```
 
-Natural `DONE` and `FAILED` results exist only on the poll that reaches the
-terminal transition, so the owner must not infer completion from a later status
-read. Cancellation is different: its terminal result is retained until exactly
-one `pollJob()` call retrieves it. While that result is pending, later job
-starts and fallible synchronous hardware operations return `BUSY` without I2C;
-`tick()` also performs no I2C. Cached inspection and zero-I2C `end()` remain
-available.
+Capture `DONE` or `FAILED` on the poll that returns it. A callback can finish
+after the owner's deadline. The example reports a late `DONE` to the caller
+as an owner timeout. The job still completed and its hardware effects stand.
+On an unexpected job ID or rejected cancellation, stop scheduling that
+request. Resolve driver ownership before accepting further work.
+
+An accepted cancellation retains its terminal result until the next
+`pollJob()`. While it is pending, new jobs and fallible synchronous hardware
+operations return `BUSY`, and `tick()` performs no I2C. Zero-I2C `end()`
+discards all local state, including any pending cancellation result.
 
 Use `JobPollResult::phaseDeadlineMs` only when `phaseDeadlineActive` is true.
 It bounds NVM, conversion or idle readiness and must never replace, extend
@@ -271,11 +292,11 @@ floating. Do not drive SDA, SCL, SDO, or CSB high while VDDIO is off.
 
 ## Measurement Task
 
-After staged initialization completes, a production shared-bus owner can use
-the same envelope to start `startForcedMeasurementJob()` and advance it with
-`pollJob(now, 1)`. The start is zero-I2C. On terminal success,
-`getSampleEnvelope()` returns the atomically committed sample, timestamp,
-sample sequence, and configuration generation without touching I2C.
+After successful initialization in forced mode, call
+`startForcedMeasurementJob()`, save its new job ID and owner deadline, and
+advance it with `pollJob(now, 1)`. On timely success, use
+`getSampleEnvelope(sample)` to read the committed sample, timestamp, sequence
+and configuration generation without touching I2C.
 
 After a successful forced trigger, the poll returns `WAITING` in
 `FORCE_WAIT_TIME` with `phaseDeadlineActive == false` and
@@ -294,50 +315,45 @@ A late status check does not extend grace. If the status is already clear,
 the job can read the sample within the remaining callback budget. Use the
 active flag to distinguish an inactive deadline from one that wraps to zero.
 
-`requestMeasurement()` plus scheduled `tick(nowMs)` remains a synchronous
-compatibility path for simpler single-owner applications:
+### Scheduling with requestMeasurement() and tick()
+
+For a single owner that can afford multiple transfers in one call, use
+`requestMeasurement()` and `tick(nowMs)` after initialization. Call this
+function on each scheduler tick. Set `due` when a sampling period starts.
+The owner skips periods that arrive during an outstanding request.
 
 ```cpp
-void bmeTask() {
-  BME280::Status st = initBme280();
-  if (!st.ok()) {
-    publishBmeFault(st);
+bool capturePending = false;  // Private to the owner of this instance.
+
+void serviceCapture(bool due) {
+  if (!capturePending) {
+    if (due) {
+      const BME280::Status request = bme.requestMeasurement();
+      capturePending = request.inProgress();
+      if (!capturePending) {
+        publishBmeFault(request);
+      }
+    }
     return;
   }
 
-  uint32_t nextRequestMs = appMonotonicMs(nullptr);
-
-  for (;;) {
-    const uint32_t now = appMonotonicMs(nullptr);
-
-    if (timeReached(now, nextRequestMs)) {
-      BME280::Status req = bme.requestMeasurement();
-      if (!req.ok() && !req.inProgress()) {
-        publishBmeFault(req);
-      }
-      nextRequestMs = now + samplePeriodMs;
-    }
-
-    bme.tick(now);
-
-    if (bme.measurementReady()) {
-      BME280::Measurement m;
-      BME280::Status read = bme.getMeasurement(m);
-      if (read.ok()) {
-        if (m.temperatureValid) {
-          publishTemperature(m.temperatureC);
-        }
-        if (m.pressureValid) {
-          publishPressure(m.pressurePa);
-        }
-        if (m.humidityValid) {
-          publishHumidity(m.humidityPct);
-        }
-      }
-    }
-
-    sleepUntilNextSchedulerTick();
+  bme.tick(appMonotonicMs(nullptr));
+  BME280::Status status = bme.lastMeasurementStatus();
+  if (status.inProgress()) {
+    return;
   }
+  capturePending = false;
+  BME280::Measurement sample{};
+  if (status.ok()) {
+    status = bme.getMeasurement(sample);
+  }
+  if (!status.ok()) {
+    publishBmeFault(status);
+    return;
+  }
+  if (sample.temperatureValid) publishTemperature(sample.temperatureC);
+  if (sample.pressureValid) publishPressure(sample.pressurePa);
+  if (sample.humidityValid) publishHumidity(sample.humidityPct);
 }
 ```
 
@@ -365,12 +381,11 @@ coherent result even when a subsequent conversion is underway. In forced
 mode, budget one status read per eligible tick and one burst when ready.
 Both modes use wrap-safe deadlines across `uint32_t` rollover.
 
-`hasSample()` means the latest successful raw/compensated sample is cached; it
-does not by itself prove freshness for the current request. Use
+`hasSample()` indicates that a sample is cached. Use
 `sampleFreshness()` or `sampleFresh(nowMs, maxAgeMs)` before publishing data.
-`STALE_AFTER_ERROR` means a later refresh failed or is still non-OK, and
-`STALE_AFTER_CONFIG_DIRTY` means the hardware configuration may differ from the
-driver cache. `STALE_AFTER_CONFIG_CHANGE` means the sample belongs to an older
+`STALE_AFTER_ERROR` includes a refresh still in progress.
+`STALE_AFTER_CONFIG_DIRTY` indicates unsynchronized configuration or invalid
+calibration. `STALE_AFTER_CONFIG_CHANGE` means the sample belongs to an older
 configuration generation.
 Dirty transitions clear pending/unread measurement readiness but preserve the
 last `SampleEnvelope` for explicitly stale diagnostics. Terminal status-read,
@@ -412,22 +427,27 @@ driver from inside the BME280 transport callbacks.
 
 If another device needs a bus reset, treat it as an application-level event:
 
-1. Stop new transfers and acquire the bus manager lock.
-2. Put affected devices into a known state when possible.
-3. Perform the platform-specific bus recovery or peripheral reset outside the
-   BME280 core driver.
-4. Reinitialize bus handles if the platform requires it.
-5. Start `startResyncJob()` from task context and poll it under the original
-   application deadline. Use `startSoftResetJob()` only when application policy
-   explicitly requires a device reset.
-6. Request a fresh sample before publishing BME280 data again.
+1. Pause new requests and let any in-flight callback finish within its timeout.
+2. Cancel active staged work and retrieve any retained cancellation result.
+   Clear the owner's pending capture flag. If the sensor may have lost state,
+   check the result of `invalidateDeviceState()` before proceeding.
+3. Acquire the bus manager lock with a finite timeout. Perform the platform
+   recovery and update any bus or device handles in the callback context.
+4. Release the bus lock before polling the driver. Its callbacks must acquire
+   the same lock. Report any recovery error before resuming transfers.
+5. From task context, use `startResyncJob()` for an initialized instance or
+   `startInitJob()` when initialization is incomplete. Keep the original
+   deadline for any request still in progress.
+6. After successful synchronization, request a fresh sample before publishing
+   BME280 data again.
 
 ## Recovery Policy
 
-The driver tracks communication health for the current health session. A
-successful `begin()` starts a new session and resets total success/failure
-counters. Consecutive failures move the driver through `DEGRADED` and then
-`OFFLINE` according to `Config::offlineThreshold`.
+An admitted `begin()` or `startInitJob()` resets the health counters before
+validating the configuration. After initialization, consecutive tracked
+transport or device-state failures yield `DEGRADED` below the failure
+threshold and `OFFLINE` at or above it. A threshold of one makes the first
+failure sufficient for `OFFLINE`.
 
 `OFFLINE` is an observational failure-threshold state, not an I2C admission
 gate. The owner may still perform an explicit probe, retry, resync, or reset; a
@@ -458,10 +478,10 @@ resync target and `RESYNC_REQUIRED` blocks measurement until a full apply or
 resync succeeds. This makes partial hardware state visible without asking the
 application to duplicate the register sequence.
 
-Raw register writes are diagnostics, not normal configuration APIs. Writes that
-overlap `ctrl_hum`, `ctrl_meas`, `config`, or `reset` mark
-`hardwareConfigDirty()` and require `recover()` or `begin()` before the cached
-configuration should be trusted again.
+Reserve raw register writes for diagnostics. A successful or ambiguous write
+that overlaps `ctrl_hum`, `ctrl_meas`, `config` or `reset` marks the configuration
+dirty. Use `startResyncJob()` or `recover()` to verify identity, reload
+calibration and apply the cached settings before sampling again.
 
 The driver exposes no writable-NVM, calibration-trim, or factory-programming
 API. It only waits for the BME280's internal calibration NVM copy to finish
@@ -486,12 +506,9 @@ These are callback-count caps only. They do not define an overall application
 deadline or elapsed-time guarantee; the bus-manager timeout, owner scheduling
 cadence, queue time, and application deadline remain outside the library.
 
-`readCalibrationRaw()` is a diagnostic/commissioning read rather than a
-steady sampling operation. It is still fixed and bounded: one 26-byte burst for
-`0x88..0xA1` followed by one 7-byte burst for `0xE1..0xE7`. The H1 byte is
-`CalibrationRaw::tp[25]`; there is no redundant third transaction. The library
-does not expose calibration or NVM writes, so write endurance, unknown write
-completion, and maintenance retry policy do not arise in its public surface.
+`readCalibrationRaw()` uses one 26-byte burst for `0x88..0xA1` followed by
+one 7-byte burst for `0xE1..0xE7`. The first burst includes the H1 byte in
+`CalibrationRaw::tp[25]`.
 
 ## HIL Evidence Expectations
 
@@ -511,9 +528,8 @@ record evidence beyond host tests:
 - shared-bus contention or coexistence test notes for the other devices on the
   bus.
 
-Use `docs/HARDWARE_VALIDATION.md` for the HIL procedure, evidence schema, and
-result ledger. CI, PlatformIO builds, package checks, and Doxygen generation do
-not prove physical bus margin, environmental accuracy, or field readiness.
+Use the [hardware validation guide](HARDWARE_VALIDATION.md) for the HIL
+procedure, evidence schema and result ledger.
 
 For a shared-bus production claim, add application-level evidence:
 
@@ -521,5 +537,5 @@ For a shared-bus production claim, add application-level evidence:
 - lock-timeout behavior when the bus manager is intentionally held too long;
 - a bounded retry/backoff decision after BME280 address NACK or timeout;
 - recovery after a fault injected by another bus client, if that claim is made;
-- scheduler evidence that `tick()` still runs under expected application load;
+- scheduler evidence that `pollJob()` or `tick()` runs under expected load;
 - proof that no ISR directly calls BME280 public APIs.

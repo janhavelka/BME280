@@ -1,55 +1,36 @@
-# BME280 Documentation
+# BME280 documentation
 
-This directory contains maintained integration, hardware-validation, and
-chip-reference documentation. Public API details live in the Doxygen comments
-under `include/BME280/`; release history lives in `../CHANGELOG.md`.
+Start with the [driver README](../README.md) for installation, the Arduino
+quick start, API behavior and the validation commands. The
+[public headers](../include/BME280/BME280.h) contain the detailed API
+contracts. The [changelog](../CHANGELOG.md) distinguishes released and
+unreleased behavior.
 
-## Maintained Documents
+## Integration and device reference
 
-- `../README.md`: installation, quick start, API overview, behavior, and
-  validation commands.
-- `IDF_PORT.md`: native ESP-IDF component and transport boundary.
-- `PRODUCTION_SHARED_BUS_GUIDE.md`: application-owned bus, locking, scheduling,
-  deadlines, and recovery guidance.
-- `HARDWARE_VALIDATION.md`: the single HIL procedure, evidence schema, current
-  status, and qualification boundary.
-- `BME280_Register_Reference.md`: implementation-facing register, calibration,
-  and timing notes.
-- `MIGRATION_3X.md`: the backlog of deliberate 3.x breaking changes, with the
-  coordinated edits each one needs.
-- `BME280_datasheet.pdf`: Bosch BME280 datasheet used as primary device
-  evidence. Verify critical values against the PDF when changing protocol,
-  compensation, timing, or electrical contracts.
+- [ESP-IDF port](IDF_PORT.md) covers component setup, transport callbacks
+  and scheduling.
+- [Shared-bus guide](PRODUCTION_SHARED_BUS_GUIDE.md) covers ownership,
+  locking, deadlines and recovery.
+- [Hardware validation](HARDWARE_VALIDATION.md) records the hardware
+  runs by revision, their limitations and the procedure for new runs.
+- [Register and timing reference](BME280_Register_Reference.md) summarizes
+  register fields, calibration, conversion times and coherent reads.
+- The [Bosch datasheet](BME280_datasheet.pdf) is the primary reference
+  for device behavior, electrical specifications and handling.
 
-## Generated and Local Artifacts
+The [3.x migration backlog](https://github.com/janhavelka/BME280/blob/main/docs/MIGRATION_3X.md)
+is maintained in the source repository and excluded from the library package.
 
-These paths are generated or local and are not release evidence by default:
+## Evidence and cleanup
 
-- `docs/doxygen/` - generated HTML API documentation;
-- `hil_logs/<run>/serial_transcript.txt` - selected raw hardware evidence,
-  retained when the corresponding ledger row is maintained; this repository's
-  retained set is the clean-source campaign, expanded long campaign, and final
-  flashed gate;
-- other files under `hil_logs/` - generated plans, summaries, matrices, CSVs,
-  manifests, and checklists;
-- `.pio/` - PlatformIO builds, dependencies, and disposable dry-run plans;
-- `BME280-*.tar.gz` - generated package archives.
+Keep the three tracked `hil_logs/<run>/serial_transcript.txt` files with
+their entries in [the hardware ledger](HARDWARE_VALIDATION.md). They cover
+the ESP32-S2 clean-source run, expanded campaign and final flashed gate.
+Formal qualification also requires a complete manifest and supporting
+artifacts in durable storage. Preserve the Bosch PDF and register reference.
 
-Dry-run plans and reproducible derived HIL reports may be deleted. Retain each
-selected raw transcript and its concise result/evidence boundary in
-`HARDWARE_VALIDATION.md`. A formal qualification claim additionally requires
-the complete package, including its manifest and supporting artifacts, in
-durable tracked storage or an immutable release asset. The tracked Bosch
-datasheet and maintained register reference are source evidence and must not
-be treated as generated documentation.
-
-Keep durable contracts and unresolved migration work in the maintained files
-above. One-off prompts, completed review dossiers, implementation plans, and
-derived reports should be removed once their useful conclusions have been
-integrated.
-
-Software fault injection proves driver behavior at the transport callback
-boundary; it does not prove electrical bus behavior. Generated serial summaries
-likewise do not prove physical wiring, bus margin, sensor accuracy, humidity
-handling, or field stability. `HARDWARE_VALIDATION.md` defines the release
-scope and records only claims supported by retained evidence.
+Generated HTML in `docs/doxygen/`, PlatformIO build output, dry-run plans
+in `.pio/hil_dry_runs/` and local package archives are disposable. Remove
+completed prompts and review reports once the fixes, tests and durable
+guidance are in place.

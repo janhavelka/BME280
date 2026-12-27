@@ -42,10 +42,10 @@ Thank you for considering contributing to this project!
 
 ### Validation gate
 
-The canonical command list lives in one place: the **Validation** section of
-[README.md](README.md). Run it in full for release-facing changes; it is the
-same set CI enforces. Do not copy the list into other documents - link to it, so
-there is only one thing to keep in step with CI.
+Run the [README validation gate](README.md#validation) in full for
+release-facing changes. It includes local HIL dry runs as well as the
+checks in [CI](.github/workflows/ci.yml). Link to the command list there
+so it stays in one place.
 
 On Windows, run PlatformIO only through the repository wrapper
 (`.\scripts\pio.cmd`), never a separately installed Core.

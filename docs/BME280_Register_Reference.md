@@ -1,24 +1,23 @@
 # BME280 Register and Timing Reference
 
-Source: `BME280_datasheet.pdf`, Bosch Sensortec BME280 datasheet, revision
-1.24, February 2024.
+Use the [Bosch BME280 datasheet](BME280_datasheet.pdf) for electrical limits,
+compensation, handling and full protocol details. The cover and section 12
+identify revision 1.24, February 2024 (BST-BME280-DS001-24). Some page
+footers still show 1.23. This guide covers the library's I2C interface.
 
-This is a maintained convenience index for the I2C driver. The vendor PDF is
-authoritative for electrical limits, compensation code, package/handling data,
-and any detail omitted here. The library intentionally supports BME280 I2C
-only; SPI and BMP280 compatibility are outside its public contract.
+## 1) Bus addressing and transactions
 
----
+Tie CSB to VDDIO before power-on. Pulling CSB low disables I2C until the
+next power-on reset. Strap SDO to GND for the 7-bit address `0x76` or
+VDDIO for `0x77`. Never leave it floating (sections 6.1 and 6.2).
 
-## 1) Bus addressing (I2C)
-
-7-bit I2C slave address depends on **SDO** pin:
-- SDO = GND -> **0x76**
-- SDO = VDDIO -> **0x77**
-
----
+A burst read uses a register pointer and a repeated START. Addresses
+increment during reads. For writes, send one address/value pair per
+register (sections 6.2.1 and 6.2.2).
 
 ## 2) Core registers (data + control)
+
+The reset values below follow table 18.
 
 | Address | Name | Access | Reset | Notes |
 |---|---|---|---|---|
@@ -67,63 +66,52 @@ only; SPI and BMP280 compatibility are outside its public contract.
 | 0xE5[7:4] / 0xE6 | dig_H5 [3:0] ; [11:4] | signed short |
 | 0xE7 | dig_H6 | signed char |
 
-### Humidity packing detail (important)
-- `dig_H4` uses bytes `0xE4` and low nibble of `0xE5`
-- `dig_H5` uses high nibble of `0xE5` and `0xE6`
-- `dig_H6` is `0xE7` (signed char)
+Read `0x88..0xA1` and `0xE1..0xE7` in two bursts after `im_update` clears.
+The first burst includes the unused byte at `0xA0` and `dig_H1` at index
+25. Sign-extend `dig_H4` and `dig_H5` from 12 bits after joining the
+nibbles shown in table 16 (section 4.2.2).
 
----
+## 4) Control and status fields
 
-## 4) Bitfields / enums (exact encodings)
+The chip accepts several equivalent bit patterns (tables 19–28). The
+typed driver accepts only the named enum values. Use `101` for X16
+oversampling, `100` for filter coefficient 16 and `01` for forced mode.
 
-### 4.1 ctrl_hum (0xF2)
-- Bits `[2:0]` = `osrs_h`
+### Oversampling and mode
 
-| osrs_h[2:0] | Humidity oversampling |
+`ctrl_hum` (`0xF2`) holds `osrs_h` in bits 2–0. After changing it, write
+`ctrl_meas` (`0xF4`) to latch the setting. That register holds `osrs_t`
+in bits 7–5, `osrs_p` in bits 4–2 and `mode` in bits 1–0.
+
+| Oversampling bits | Channel setting |
 |---|---|
-| 000 | Skipped (output set to 0x8000) |
-| 001 | oversampling x1 |
-| 010 | oversampling x2 |
-| 011 | oversampling x4 |
-| 100 | oversampling x8 |
-| 101, others | oversampling x16 |
+| 000 | Skipped |
+| 001 | X1 |
+| 010 | X2 |
+| 011 | X4 |
+| 100 | X8 |
+| 101, 110, 111 | X16 |
 
-> Datasheet rule: after writing `ctrl_hum`, you must write `ctrl_meas` for the change to become effective.
+Skipped temperature and pressure channels output `0x80000` and skipped
+humidity outputs `0x8000`. Enabled channels can produce these same
+numbers. Use the channel validity flags. The driver requires temperature
+for compensation and rejects an all-skipped configuration.
 
-### 4.2 status (0xF3)
-- Bit 3: `measuring` (1 while conversion running)
-- Bit 0: `im_update` (1 while NVM calibration data is being copied)
-
-### 4.3 ctrl_meas (0xF4)
-- Bits `[7:5]` = `osrs_t`
-- Bits `[4:2]` = `osrs_p`
-- Bits `[1:0]` = `mode`
-
-| osrs_t[2:0] | Temperature oversampling |
+| Mode bits | Chip mode |
 |---|---|
-| 000 | Skipped (output set to 0x80000) |
-| 001 | oversampling x1 |
-| 010 | oversampling x2 |
-| 011 | oversampling x4 |
-| 100 | oversampling x8 |
-| 101, others | oversampling x16 |
+| 00 | Sleep |
+| 01 or 10 | Forced, then automatic return to sleep |
+| 11 | Normal |
 
-| osrs_p[2:0] | Pressure oversampling |
-|---|---|
-| 000 | Skipped (output set to 0x80000) |
-| 001 | oversampling x1 |
-| 010 | oversampling x2 |
-| 011 | oversampling x4 |
-| 100 | oversampling x8 |
-| 101, others | oversampling x16 |
+### Status (0xF3)
 
-| mode[1:0] | Mode |
-|---|---|
-| 00 | Sleep mode |
-| 01 and 10 | Forced mode |
-| 11 | Normal mode |
+- Bit 3, `measuring`, clears when the result reaches the data registers.
+  A clear bit alone can also mean normal-mode standby. Verify SLEEP mode
+  in `ctrl_meas` before changing sleep-only settings.
+- Bit 0, `im_update`, signals an NVM copy to image registers. This happens
+  at power-on reset and before each conversion (table 21).
 
-### 4.4 config (0xF5)
+### Config (0xF5)
 - Bits `[7:5]` = `t_sb` (standby time in normal mode)
 - Bits `[4:2]` = `filter` (IIR filter)
 - Bit `[0]` = `spi3w_en` (3-wire SPI enable; keep 0 for I2C)
@@ -147,18 +135,15 @@ only; SPI and BMP280 compatibility are outside its public contract.
 | 011 | 8 |
 | 100, others | 16 |
 
-> Datasheet behavior: a `config` write in **normal** mode may be ignored. This
-> driver therefore requests sleep, confirms both `status.measuring` is clear
-> and `ctrl_meas.mode` is SLEEP in one `0xF3..0xF4` read, writes `config`, and
-> restores normal mode when required. An idle device still in another mode
-> returns `RESYNC_REQUIRED` before further settings or calibration access.
+Normal-mode writes to `config` may be ignored (section 5.4.6). The
+driver requests sleep, then checks both status and mode in one
+`0xF3..0xF4` read. An idle sensor still in another mode causes
+`RESYNC_REQUIRED` before further settings or calibration access.
 
-When temperature or pressure acquisition is skipped, its IIR filter memory is
-retained rather than reset. The first sample after re-enabling that channel can
-therefore be filtered against pre-skip history; changing the filter setting is
-the explicit way to reset that history.
-
----
+Skipping a temperature or pressure measurement preserves its IIR memory.
+Writing the filter register resets that history (section 3.4.4). A full
+settings apply writes `config` even for a mode-only change. The individual
+mode and oversampling setters leave it untouched.
 
 ## 5) Soft reset and chip ID
 
@@ -171,50 +156,41 @@ the explicit way to reset that history.
 
 ---
 
-## 6) Measurement time (for non-blocking scheduling)
+## 6) Measurement timing and readout
 
-The datasheet provides formulas for active measurement time as a function of oversampling.
+In section 9.1 the oversampling factors `T`, `P` and `H` are multipliers
+(0, 1, 2, 4, 8 or 16). Omit the entire term for each skipped channel,
+including its fixed overhead.
 
-Let:
-- `T = osrs_t`, `P = osrs_p`, `H = osrs_h` where skipped = 0, x1=1, x2=2, x4=4, x8=8, x16=16.
+| Time in ms | Base | Temperature | Pressure | Humidity |
+|---|---|---|---|---|
+| Typical | 1 | 2 × T | 2 × P + 0.5 | 2 × H + 0.5 |
+| Maximum | 1.25 | 2.3 × T | 2.3 × P + 0.575 | 2.3 × H + 0.575 |
 
-**Typical active time (ms):**
-- `t_meas_typ = 1 + (2*T if T!=0 else 0) + ((2*P + 0.5) if P!=0 else 0) + ((2*H + 0.5) if H!=0 else 0)`
+`estimateMeasurementTimeUs()` gives the maximum for valid settings.
+`estimateMeasurementTimeMs()` adds a 1 ms margin and rounds up.
 
-**Maximum active time (ms):**
-- `t_meas_max = 1.25 + (2.3*T if T!=0 else 0) + ((2.3*P + 0.575) if P!=0 else 0) + ((2.3*H + 0.575) if H!=0 else 0)`
+- **Forced mode.** `requestMeasurement()` starts timing after the trigger
+  write or when it detects an existing conversion. A staged forced job
+  starts its wait on the first poll after the trigger. Poll promptly,
+  even with zero callback budget. Once eligible, both paths check
+  `measuring` before reading. With temperature and pressure X16 and
+  humidity skipped, the maximum is 75.425 ms and the driver waits 77 ms.
+- **Normal mode.** A chip cycle includes one conversion and one standby
+  interval. To allow a full conversion after the request, the driver waits
+  two conversion estimates plus the worst-case standby (nominal × 1.25,
+  rounded up, table 1). The next eligible tick reads the latest completed
+  result even if another conversion is running. Freshness assumes the
+  sensor keeps cycling as configured.
 
-Practical driver guidance:
-- In **forced mode**, write mode=forced, then wait at least `t_meas_max` (deadline-based), then burst-read data registers.
-- In **normal mode**, sampling period is approximately `t_meas + tstandby`.
+Read pressure, temperature and humidity in one `0xF7..0xFE` burst.
+Register shadowing keeps the result coherent during the burst (sections
+3.3.4 and 4.1).
 
----
+## 7) Calibration and reserved addresses
 
-## 7) Driver "gotchas" worth encoding as tests
-- Changing `ctrl_hum` requires a subsequent write to `ctrl_meas`.
-- Normal-mode `config` writes may be ignored; this driver applies them only
-  after requesting sleep and confirming both measurement has stopped and the
-  mode readback is SLEEP. A clear `measuring` bit alone also occurs in normal
-  standby and cannot prove that the sleep request took effect.
-- Always burst-read `0xF7..0xFE` to keep pressure/temp/humidity coherent.
-- Verify chip_id before trusting calibration data.
-
-
----
-
-## 8) Reserved / not used address ranges (from memory map)
-- `0x88..0xA1`: calibration block 0 (T/P + H1)
-- `0xA2..0xCF`: not used / reserved (leave untouched)
-- `0xD0`: chip ID
-- `0xD1..0xDF`: reserved
-- `0xE0`: soft reset
-- `0xE1..0xE7`: calibration block 1 (humidity)
-- `0xE8..0xF1`: left untouched by this driver. Datasheet Table 18 labels
-  `0xE1..0xF0` as `calib26..calib41`, while section 4.2.2 documents humidity
-  calibration only through `0xE7`; the stricter range here acknowledges that
-  internal ambiguity rather than treating either description as settled.
-- `0xF2..0xF5`: control/status/config
-- `0xF6`: reserved
-- `0xF7..0xFE`: measurement data
-
-Driver rule: never write to reserved registers. Reads are allowed but meaningless.
+Table 18 labels `0xE1..0xF0` as calibration image space. Only
+`0xE1..0xE7` is needed for the humidity coefficients in table 16.
+Leave the remaining bytes untouched. Avoid writes to reserved or
+undocumented addresses, including `0xA2..0xCF`, `0xD1..0xDF`, `0xF1`,
+`0xF6` and `0xFF`. The raw diagnostic API does not enforce this rule.
