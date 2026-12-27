@@ -397,7 +397,7 @@ struct SettingsSnapshot {
   bool measurementRequested = false;          ///< True while the scheduler has a pending capture
   bool measurementReady = false;              ///< True when an unread cached measurement is ready
   ConversionState conversionState = ConversionState::IDLE; ///< Forced-conversion knowledge
-  Status lastMeasurementStatus = Status::Ok(); ///< Last request/tick status for measurement scheduling
+  Status lastMeasurementStatus = Status::Ok(); ///< Latest request, tick or forced job status
   bool hasSample = false;                     ///< True when a compensated sample is cached
   SampleFreshness sampleFreshness = SampleFreshness::NONE; ///< Freshness of the cached sample
   ConfigSyncState configSyncState = ConfigSyncState::RESYNC_REQUIRED; ///< Cached/device config relation
@@ -544,8 +544,8 @@ public:
   Status startInitJob(const Config& config);
 
   /// Start a staged forced-mode measurement job.
-  /// The poll that writes the trigger returns WAITING in FORCE_WAIT_TIME with
-  /// no active deadline. Poll again promptly with a current timestamp to arm
+  /// A successful trigger returns WAITING in FORCE_WAIT_TIME with no active
+  /// deadline. Poll again promptly with a current timestamp to arm
   /// the full conversion wait without I2C. A zero callback budget suffices.
   /// Delaying this poll adds latency. Keep the original application deadline.
   /// @return IN_PROGRESS when accepted, RESYNC_REQUIRED when cached device
@@ -690,10 +690,10 @@ public:
   /// @return Current settings generation, or zero before a completed apply.
   uint32_t configGeneration() const { return _configGeneration; }
 
-  /// Last measurement scheduler/capture status recorded by requestMeasurement()
-  /// or tick(). This is Status::Ok() after a sample is captured, IN_PROGRESS
-  /// while a request is pending, and the original error when polling, raw read,
-  /// or compensation fails.
+  /// Latest status from requestMeasurement(), tick() or a staged forced job.
+  /// Acceptance sets IN_PROGRESS, successful capture sets OK, and a failed
+  /// capture retains the original error. Check measurementReady() for an
+  /// unread result.
   /// @return Last measurement scheduling or capture status
   Status lastMeasurementStatus() const { return _lastMeasurementStatus; }
   
@@ -773,8 +773,9 @@ public:
   // Measurement API
   // =========================================================================
   
-  /// Request a measurement (non-blocking).
-  /// In FORCED mode: triggers measurement if idle.
+  /// Schedule a measurement without waiting for conversion.
+  /// FORCED mode reads status and writes the trigger only if idle. Each
+  /// transfer can block for the configured transport timeout.
   /// If an existing forced conversion is detected, the scheduler reserves one
   /// complete configured conversion interval plus readiness grace from the
   /// detection time. In NORMAL mode it reserves two estimated conversions
@@ -888,8 +889,8 @@ public:
   // =========================================================================
 
   /// Set operating mode (SLEEP, FORCED, NORMAL).
-  /// FORCED is an on-demand policy and does not trigger a conversion until
-  /// requestMeasurement() is called. A successful mode change invalidates the
+  /// FORCED leaves the sensor asleep until requestMeasurement() or a staged
+  /// forced job triggers a conversion. A successful mode change invalidates the
   /// cached sample. Writes only ctrl_meas (0xF4) after the sleep/idle
   /// sequence, so it does not reset the BME280 IIR filter history.
   /// A post-write readback mismatch returns RESYNC_REQUIRED with the packed

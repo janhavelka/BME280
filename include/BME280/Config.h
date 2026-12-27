@@ -140,7 +140,7 @@ constexpr const char* toString(Oversampling value) {
 /// Measurement mode
 enum class Mode : uint8_t {
   SLEEP = 0,  ///< No measurements, lowest power
-  FORCED = 1, ///< On-demand single measurement; requestMeasurement() triggers conversion
+  FORCED = 1, ///< One measurement per trigger from a request or staged forced job
   NORMAL = 3  ///< Continuous measurements
 };
 
@@ -299,9 +299,9 @@ constexpr bool isBme280ChipId(uint8_t chipId) { return chipId == 0x60; }
 /// The application owns shared-bus serialization, timeout policy, recovery, and
 /// all platform resources; the core driver never resets or reconfigures the bus.
 ///
-/// `nowMs` is optional for `begin()` but required for compatibility
-/// measurement scheduling. `pollJob(nowMs)`, `tick(nowMs)`, and `nowMs(user)`
-/// must use the same monotonic clock.
+/// Only `requestMeasurement()` requires the `nowMs` hook. Staged jobs use
+/// the timestamp supplied to `pollJob()`. Polls, ticks and the hook must
+/// use the same monotonic clock.
 ///
 /// The address must be 0x76 or 0x77. I2C and NVM timeouts must be nonzero and
 /// less than INT32_MAX. Conversion-ready grace must be nonzero and small enough
@@ -315,7 +315,7 @@ struct Config {
   I2cWriteReadFn i2cWriteRead = nullptr; ///< I2C write-read function pointer
   void* i2cUser = nullptr;               ///< User context for callbacks
 
-  // === Timing Hooks (optional for begin, required for measurement scheduling) ===
+  // === Timing hook ===
   NowMsFn nowMs = nullptr;               ///< Monotonic millisecond source; required by requestMeasurement()
   void* timeUser = nullptr;              ///< User context for timing hook
   

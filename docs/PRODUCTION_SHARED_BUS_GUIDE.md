@@ -260,9 +260,9 @@ starts and fallible synchronous hardware operations return `BUSY` without I2C;
 `tick()` also performs no I2C. Cached inspection and zero-I2C `end()` remain
 available.
 
-`JobPollResult::phaseDeadlineMs` is an active BME280 chip-phase deadline for
-NVM, conversion, or idle readiness. It is not the application deadline and
-must not replace, extend, or restart `ownerDeadlineMs`. The owner may log
+Use `JobPollResult::phaseDeadlineMs` only when `phaseDeadlineActive` is true.
+It bounds NVM, conversion or idle readiness and must never replace, extend
+or restart `ownerDeadlineMs`. The owner may log
 `JobPhase`, `phaseDeadlineActive`, `phaseDeadlineMs`, `callbacksUsed`, and
 `ConversionState` as bounded progress evidence.
 
@@ -277,7 +277,7 @@ the same envelope to start `startForcedMeasurementJob()` and advance it with
 `getSampleEnvelope()` returns the atomically committed sample, timestamp,
 sample sequence, and configuration generation without touching I2C.
 
-The poll that writes the forced trigger returns `WAITING` in
+After a successful forced trigger, the poll returns `WAITING` in
 `FORCE_WAIT_TIME` with `phaseDeadlineActive == false` and
 `phaseDeadlineMs == 0`. Schedule another poll promptly using a fresh
 clock reading, even if the millisecond value has not changed. A budget
@@ -286,8 +286,9 @@ spent acquiring the bus and writing the trigger cannot consume the sensor's
 conversion interval. A delayed poll adds latency. Keep the original
 `ownerDeadlineMs` and check it before every poll.
 
-For example, if a trigger poll starts at 1000 ms and its write completes at
-1040 ms, a poll at 1040 ms starts a 77 ms wait ending at 1117 ms. With
+With temperature and pressure at X16 and humidity skipped, the estimated
+wait is 77 ms. If a trigger poll starts at 1000 ms and its write completes
+at 1040 ms, a poll at 1040 ms starts the wait ending at 1117 ms. With
 20 ms of grace, a busy status at 1137 ms ends the job with `TIMEOUT`.
 A late status check does not extend grace. If the status is already clear,
 the job can read the sample within the remaining callback budget. Use the

@@ -5061,7 +5061,9 @@ void test_normal_mode_request_waits_for_fresh_cycle() {
   bus.nowMs += 1U;
   dev.tick(bus.nowMs);
   TEST_ASSERT_TRUE(dev.measurementReady());
-  TEST_ASSERT_GREATER_THAN_UINT32(readsAfterRequest, bus.readCalls);
+  TEST_ASSERT_EQUAL_UINT32(readsAfterRequest + 1u, bus.readCalls);
+  TEST_ASSERT_EQUAL_HEX8(cmd::REG_DATA_START, bus.lastReadReg);
+  TEST_ASSERT_EQUAL_UINT32(8u, bus.lastReadLen);
 }
 
 Config shortStandbyConfig(FakeBus& bus) {
@@ -5820,7 +5822,6 @@ void test_forced_job_allows_full_conversion_after_delayed_trigger() {
     TEST_ASSERT_TRUE(snap.conversionState == ConversionState::IN_PROGRESS);
     TEST_ASSERT_EQUAL_UINT32(c.start, snap.measurementStartMs);
     assertBusyReason(dev.requestMeasurement(), BusyReason::STAGED_JOB_ACTIVE);
-    dev.tick(bus.nowMs);
 
     // Poll offsets from write completion. The simulated sensor needs 75 ms.
     const uint32_t trigger = bus.nowMs;
@@ -5838,7 +5839,11 @@ void test_forced_job_allows_full_conversion_after_delayed_trigger() {
       TEST_ASSERT_EQUAL_UINT32(trigger + 77u, result.phaseDeadlineMs);
       TEST_ASSERT_EQUAL_UINT8(0u, result.callbacksUsed);
     }
+    // The staged job still owns the capture 76 ms after the trigger took effect.
+    dev.tick(bus.nowMs);
     TEST_ASSERT_TRUE(dev.getSettings(snap).ok());
+    TEST_ASSERT_TRUE(snap.measurementRequested);
+    TEST_ASSERT_TRUE(snap.lastMeasurementStatus.inProgress());
     TEST_ASSERT_EQUAL_UINT32(c.start, snap.measurementStartMs);
     TEST_ASSERT_EQUAL_UINT32(calls + 1u, totalBusCalls(bus));
 
@@ -5881,9 +5886,13 @@ void test_forced_job_delayed_trigger_grace_is_fixed_even_with_late_polls() {
     TEST_ASSERT_TRUE(dev.startForcedMeasurementJob().inProgress());
     JobPollResult result = pollWithBudget(dev, bus, 4);
     TEST_ASSERT_EQUAL_UINT8(1u, result.callbacksUsed);
+    TEST_ASSERT_TRUE(result.state == JobState::WAITING);
+    TEST_ASSERT_TRUE(result.status.inProgress());
     TEST_ASSERT_FALSE(result.phaseDeadlineActive);
-    bus.nowMs = c.armMs;
-    result = pollWithBudget(dev, bus, 1);
+    TEST_ASSERT_EQUAL_UINT32(0u, result.phaseDeadlineMs);
+    // The clock advances after the caller samples the arming timestamp.
+    bus.nowMs = c.armMs + 1u;
+    result = pollAtWithBudget(dev, bus, c.armMs, 1);
     TEST_ASSERT_EQUAL_UINT8(0u, result.callbacksUsed);
     TEST_ASSERT_TRUE(result.phaseDeadlineActive);
     TEST_ASSERT_EQUAL_UINT32(c.armMs + 77u, result.phaseDeadlineMs);
@@ -5934,7 +5943,10 @@ void test_forced_job_status_poll_limit_with_frozen_clock() {
   bus.nowMs += dev.estimateMeasurementTimeMs();
   pollBusyStatusToLimit(dev, bus);
   JobPollResult result = pollWithBudget(dev, bus, 4);
+  TEST_ASSERT_TRUE(result.state == JobState::FAILED);
   TEST_ASSERT_TRUE(result.status.is(Err::TIMEOUT));
+  TEST_ASSERT_TRUE(result.conversionState ==
+                   ConversionState::UNKNOWN_AFTER_TRIGGER_ERROR);
   TEST_ASSERT_EQUAL_UINT8(1u, result.callbacksUsed);
   TEST_ASSERT_EQUAL_HEX8(cmd::REG_STATUS, bus.lastReadReg);
   TEST_ASSERT_FALSE(dev.hasSample());
@@ -7116,8 +7128,10 @@ void test_cancellation_preserves_last_good_state_across_mutating_phases() {
     TEST_ASSERT_TRUE(dev.getSampleEnvelope(before).ok());
     const uint8_t writeLogStart = bus.writeLogLen;
 
+    TEST_ASSERT_TRUE(dev.measurementReady());
     TEST_ASSERT_TRUE(dev.startForcedMeasurementJob().inProgress());
     const JobPollResult afterTrigger = pollWithBudget(dev, bus, 1);
+    TEST_ASSERT_FALSE(dev.measurementReady());
     TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(JobPhase::FORCE_WAIT_TIME),
                             static_cast<uint8_t>(afterTrigger.phase));
     TEST_ASSERT_FALSE(afterTrigger.phaseDeadlineActive);
@@ -7165,6 +7179,23 @@ void test_cancellation_preserves_last_good_state_across_mutating_phases() {
     TEST_ASSERT_EQUAL_UINT32(0u, retrigger.phaseDeadlineMs);
     TEST_ASSERT_EQUAL_UINT32(
         2u, countWritesToRegSince(bus, cmd::REG_CTRL_MEAS, writeLogStart));
+
+    const uint32_t callsAfterRetrigger = totalBusCalls(bus);
+    const JobPollResult armed = pollWithBudget(dev, bus, 0);
+    TEST_ASSERT_TRUE(armed.phaseDeadlineActive);
+    TEST_ASSERT_EQUAL_UINT32(bus.nowMs + dev.estimateMeasurementTimeMs(),
+                             armed.phaseDeadlineMs);
+    const Status cancelledWhileArmed = dev.cancelJob(CancelReason::OWNER_REQUEST);
+    TEST_ASSERT_TRUE(cancelledWhileArmed.is(Err::CANCELLED));
+    const JobPollResult terminal = pollWithBudget(dev, bus, 0);
+    TEST_ASSERT_TRUE(terminal.status.is(Err::CANCELLED));
+    TEST_ASSERT_FALSE(terminal.phaseDeadlineActive);
+    TEST_ASSERT_EQUAL_UINT32(0u, terminal.phaseDeadlineMs);
+    TEST_ASSERT_TRUE(terminal.conversionState ==
+                     ConversionState::UNKNOWN_AFTER_TRIGGER_ERROR);
+    TEST_ASSERT_TRUE(dev.getSampleEnvelope(after).ok());
+    assertSampleEnvelopeEqual(before, after);
+    TEST_ASSERT_EQUAL_UINT32(callsAfterRetrigger, totalBusCalls(bus));
   }
 }
 
@@ -7320,6 +7351,12 @@ void test_forced_job_wrap_and_conversion_timeout_are_independent() {
 
   bus.reg[cmd::REG_STATUS] = cmd::MASK_STATUS_MEASURING;
   bus.nowMs = result.phaseDeadlineMs;
+  result = pollWithBudget(dev, bus, 0);
+  TEST_ASSERT_EQUAL_UINT8(0u, result.callbacksUsed);
+  TEST_ASSERT_TRUE(result.phase == JobPhase::FORCE_READ_STATUS);
+  TEST_ASSERT_TRUE(result.phaseDeadlineActive);
+  TEST_ASSERT_EQUAL_UINT32(bus.nowMs + cfg.conversionReadyTimeoutMs,
+                           result.phaseDeadlineMs);
   result = pollWithBudget(dev, bus, 1);
   TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(JobState::WAITING),
                           static_cast<uint8_t>(result.state));

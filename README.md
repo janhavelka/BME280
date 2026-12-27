@@ -282,7 +282,7 @@ Use typed setters or `startApplySettingsJob()` for runtime settings changes.
 ### Measurement
 
 - `Status requestMeasurement()` - Start a forced measurement or schedule a fresh normal-mode cycle; returns `IN_PROGRESS` when accepted
-- `bool measurementReady()` - True after `tick()` captures and compensates a fresh unread sample
+- `bool measurementReady()` - True when `tick()` or a staged forced job has captured a fresh unread sample
 - `Status getMeasurement(Measurement& out)` - Consume a fresh unread floating-point measurement; stale cached data is never returned as success
 - `Status getRawSample(RawSample& out)` - Get the latest raw ADC sample plus per-channel validity flags after at least one capture
 - `Status getCompensatedSample(CompensatedSample& out)` - Get fixed-point compensated values plus per-channel validity flags after at least one capture
@@ -357,9 +357,9 @@ Invalid combinations are rejected in `begin()` and typed setters before touching
 
 Configuration validation also requires address `0x76` or `0x77`; nonzero
 `i2cTimeoutMs` and `nvmReadyTimeoutMs` values below `INT32_MAX`; and a nonzero
-`conversionReadyTimeoutMs` small enough that the maximum measurement plus
-standby interval remains wrap-safe. An `offlineThreshold` of zero is normalized
-to one in the driver's cached configuration.
+`conversionReadyTimeoutMs` small enough that adding it to two maximum
+conversion estimates and maximum standby remains wrap-safe.
+The driver normalizes a zero `offlineThreshold` to one in its cached configuration.
 
 `startApplySettingsJob()` stages the desired settings in the same
 `APPLY_CONFIG` state machine used by `startApplyConfigJob()`; it does not create
@@ -458,7 +458,7 @@ sample remains explicitly stale under its prior generation.
 | API | Typical I2C transactions | Notes |
 |-----|--------------------------|-------|
 | `begin()` | chip ID read, sleep write, idle-status read, one NVM status read, calibration reads, full settings writes, settings readback | Quiesces first so calibration cannot race a normal-mode image copy; staged init owns repeated polling |
-| `requestMeasurement()` in forced mode | status read, `ctrl_meas` write | Returns `IN_PROGRESS` when accepted |
+| `requestMeasurement()` in forced mode | One status read, then a `ctrl_meas` write only if idle | Tracks an existing conversion without retriggering |
 | Eligible `tick()` in normal mode | One `0xF7..0xFE` burst read | Captures the latest complete result even during another conversion |
 | Eligible `tick()` in forced mode | One status read, then one `0xF7..0xFE` burst if ready | A busy status defers capture or ends the request on timeout |
 | `setMode()` / `setOversamplingT/P()` | sleep/desired `ctrl_meas` write, idle-status read, optional normal-mode restore, settings readback | Invalid settings are rejected before I2C; these setters never write `config` and therefore do not reset IIR history |
@@ -485,7 +485,7 @@ All transport callbacks are synchronous and individually bounded by
 |-----|----------------|
 | `begin()` | A fixed sleep-first sequence including one idle check, one NVM status read, and verified full settings apply; each transport callback receives `Config::i2cTimeoutMs` |
 | `probe()` | One chip-ID register read through raw I2C, bounded by `Config::i2cTimeoutMs` |
-| `requestMeasurement()` | Forced mode performs one status read and one mode write; normal mode schedules work and returns |
+| `requestMeasurement()` | Forced mode uses one status read and at most one mode write. Normal mode schedules work without I2C |
 | `tick()` | No I2C before eligibility. Normal mode uses one burst. Forced mode uses one status read and at most one burst per eligible tick |
 | Typed setters | Sleep/desired write, one idle-status read, only the needed settings writes, and one `0xF2..0xF5` readback |
 | `recover()` | Chip-ID read, sleep/idle transition, one NVM status read, calibration reload, and verified full settings resync |
