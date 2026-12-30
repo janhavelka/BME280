@@ -471,6 +471,7 @@ public:
   // =========================================================================
   
   /// Initialize the driver with configuration.
+  /// Admission ends a pending requestMeasurement() with CANCELLED before validation.
   /// Once admitted, calling this on an initialized instance clears its local
   /// runtime state before configuration validation or I2C. Any later failure
   /// leaves the instance uninitialized; previous cached state is not restored.
@@ -503,7 +504,8 @@ public:
   ///              timebase as Config::nowMs
   void tick(uint32_t nowMs);
   
-  /// Unbind the driver and clear all cached state without performing I2C.
+  /// Unbind without I2C. A pending requestMeasurement() ends with CANCELLED.
+  /// Clear all cached state except a CANCELLED measurement status.
   /// This operation is idempotent and may be used during teardown even when a
   /// staged job is active.
   void end();
@@ -532,6 +534,7 @@ public:
   // =========================================================================
 
   /// Start a staged initialization job. Poll with pollJob() until DONE/FAILED.
+  /// Admission ends a pending requestMeasurement() with CANCELLED before validation.
   /// Like begin(), this clears prior local runtime state before validating the
   /// new configuration. Admission failure caused by an active operation or a
   /// pending retained cancellation result preserves the current session.
@@ -554,6 +557,7 @@ public:
   Status startForcedMeasurementJob();
 
   /// Start a staged re-apply of the cached configuration.
+  /// Acceptance ends a pending requestMeasurement() with CANCELLED.
   /// Partial write failures preserve dirty config diagnostics; successful
   /// completion clears dirty config state.
   /// Unlike the selective synchronous setters, every staged apply writes
@@ -565,6 +569,7 @@ public:
 
   /// Validate and stage a desired settings snapshot using the existing
   /// APPLY_CONFIG state machine. This start performs no transport callback.
+  /// Acceptance ends a pending requestMeasurement() with CANCELLED.
   /// Before the first mutating or ambiguous write, failure or cancellation
   /// restores prior cached settings and sync state. Afterwards desired settings
   /// remain cached with RESYNC_REQUIRED until a successful full apply/resync.
@@ -581,17 +586,20 @@ public:
   /// Start a staged non-reset resynchronization job. The job verifies identity,
   /// requests sleep and confirms idle before checking NVM readiness, reloads
   /// calibration, and reapplies cached settings.
+  /// Acceptance ends a pending requestMeasurement() with CANCELLED.
   /// @return IN_PROGRESS when accepted, error otherwise
   Status startResyncJob();
 
   /// Compatibility alias for startResyncJob(). This method does not reset the
   /// sensor and reports JobKind::RESYNC.
+  /// Acceptance ends a pending requestMeasurement() with CANCELLED.
   /// @return IN_PROGRESS when accepted, error otherwise
   Status startRecoveryJob();
 
   /// Start an explicit staged soft reset followed by full resynchronization.
   /// The first transport callback writes exactly reset value 0xB6 to register
   /// 0xE0. Reset uncertainty invalidates cached calibration.
+  /// Acceptance ends a pending requestMeasurement() with CANCELLED.
   /// @return IN_PROGRESS when accepted, error otherwise
   Status startSoftResetJob();
 
@@ -648,9 +656,8 @@ public:
   /// Attempt to recover from DEGRADED/OFFLINE state by verifying chip ID,
   /// requesting sleep and confirming idle before checking NVM readiness once,
   /// reloading calibration, validating it, and reapplying cached config.
-  /// A successful recovery invalidates cached raw/compensated samples and any
-  /// pending measurement state; a failed recovery leaves pre-existing cached
-  /// samples unchanged.
+  /// Success or a failure that leaves device state uncertain ends a pending
+  /// requestMeasurement() with CANCELLED. Only success clears cached samples.
   /// @return Status::Ok() if device now responsive, error otherwise
   Status recover();
 
@@ -694,8 +701,15 @@ public:
 
   /// Latest status from requestMeasurement(), tick() or a staged forced job.
   /// Acceptance sets IN_PROGRESS, successful capture sets OK, and a failed
-  /// capture retains the original error. Check measurementReady() for an
-  /// unread result.
+  /// capture retains the original error.
+  /// A dropped request or a forced job cancelled by its owner sets CANCELLED
+  /// (detail 0). Only a new call to requestMeasurement() or
+  /// startForcedMeasurementJob() can replace it. Check the new call's
+  /// return value. BUSY can leave CANCELLED unchanged. Finish the job
+  /// and read its result before retrying. On RESYNC_REQUIRED, complete
+  /// startResyncJob() with pollJob() or call recover(). Both reload
+  /// calibration. Retry only after success.
+  /// Check measurementReady() for an unread result.
   /// @return Last measurement scheduling or capture status
   Status lastMeasurementStatus() const { return _lastMeasurementStatus; }
   
@@ -789,7 +803,8 @@ public:
   /// conversion can be tracked, BUSY if a driver request is already pending,
   /// or admission BUSY as described by the class hardware-operation contract,
   /// INVALID_CONFIG if Config::nowMs is missing, or
-  /// INVALID_PARAM in sleep mode. Returns RESYNC_REQUIRED without I2C when
+  /// INVALID_PARAM in sleep mode. Returns NOT_INITIALIZED before begin().
+  /// On an initialized driver, returns RESYNC_REQUIRED without I2C when
   /// cached configuration or calibration is not synchronized with the device.
   /// @return Scheduling status
   Status requestMeasurement();
@@ -1000,6 +1015,7 @@ public:
   /// with the root-cause status. If NVM is still busy, returns BUSY or TIMEOUT
   /// instead of hiding a polling loop; use startSoftResetJob()/pollJob() when
   /// the owner needs staged NVM polling.
+  /// A reset attempt ends a pending requestMeasurement() with CANCELLED.
   /// @return Status::Ok() on success, error otherwise
   Status softReset();
 
@@ -1209,7 +1225,8 @@ private:
   void _commitSample(const RawSample& raw,
                      const CompensatedSample& compensated,
                      int32_t tFine, uint32_t timestampMs);
-  void _cancelMeasurementTrackingForStateChange();
+  void _cancelMeasurementTrackingForStateChange(
+      const Status& statusWithoutRequest = Status::Error(Err::RESYNC_REQUIRED));
   uint32_t _measurementReadinessIntervalMs() const;
   void _startMeasurementTracking(uint32_t startMs);
   void _finishMeasurementRequest(const Status& status);

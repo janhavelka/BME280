@@ -37,7 +37,8 @@ enum class Err : uint8_t {
                              ///< non-negative. Sleep verification compares only
                              ///< ctrl_meas mode bits against zero (SLEEP).
                              ///< Other producers leave detail zero.
-  CANCELLED,                 ///< Staged job cancelled by its owner
+  CANCELLED,                 ///< The owner cancelled a staged job or the driver
+                             ///< cancelled a pending measurement (detail 0).
   DEADLINE_EXPIRED,          ///< Staged job cancelled because its owner deadline expired
   I2C_SHORT_TRANSFER         ///< Transport reported OK with unexpected byte counts
 };

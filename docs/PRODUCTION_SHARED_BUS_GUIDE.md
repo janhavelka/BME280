@@ -279,7 +279,7 @@ request. Resolve driver ownership before accepting further work.
 An accepted cancellation retains its terminal result until the next
 `pollJob()`. While it is pending, new jobs and fallible synchronous hardware
 operations return `BUSY`, and `tick()` performs no I2C. Zero-I2C `end()`
-discards all local state, including any pending cancellation result.
+discards the job and any retained job result.
 
 Use `JobPollResult::phaseDeadlineMs` only when `phaseDeadlineActive` is true.
 It bounds NVM, conversion or idle readiness and must never replace, extend
@@ -356,6 +356,13 @@ void serviceCapture(bool due) {
   if (sample.humidityValid) publishHumidity(sample.humidityPct);
 }
 ```
+
+If another operation cancels the request, the next `serviceCapture()`
+clears `capturePending` and reports [`CANCELLED`](../README.md#measurement)
+once. Keep `due` false until the operation finishes. Read any retained job
+result before retrying. If the request returns `RESYNC_REQUIRED`, complete
+`startResyncJob()` with `pollJob()` or call `recover()`. Both reload
+calibration. Keep `due` false until recovery succeeds.
 
 `requestMeasurement()` returns `INVALID_CONFIG` if no `Config::nowMs` hook is
 injected. `pollJob(nowMs, ...)` and `tick(nowMs)` use their explicit argument as

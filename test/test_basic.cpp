@@ -742,6 +742,324 @@ void assertAllHardwareApisBusy(BME280::BME280& dev, FakeBus& bus,
   TEST_ASSERT_EQUAL_UINT32(callsBefore, totalBusCalls(bus));
 }
 
+// Exercise the status-driven owner from PRODUCTION_SHARED_BUS_GUIDE.md.
+struct CaptureOwner {
+  BME280::BME280& bme;
+  FakeBus& bus;
+  bool capturePending = false;
+  unsigned faults = 0;
+  Status fault{};
+  unsigned publications = 0;
+  Measurement published{};
+
+  uint32_t appMonotonicMs(void*) const { return bus.nowMs; }
+  void publishBmeFault(Status status) {
+    ++faults;
+    fault = status;
+  }
+  void publishTemperature(float value) {
+    ++publications;
+    published.temperatureC = value;
+  }
+  void publishPressure(float value) {
+    ++publications;
+    published.pressurePa = value;
+  }
+  void publishHumidity(float value) {
+    ++publications;
+    published.humidityPct = value;
+  }
+
+  void serviceCapture(bool due) {
+    if (!capturePending) {
+      if (due) {
+        const BME280::Status request = bme.requestMeasurement();
+        capturePending = request.inProgress();
+        if (!capturePending) {
+          publishBmeFault(request);
+        }
+      }
+      return;
+    }
+
+    bme.tick(appMonotonicMs(nullptr));
+    BME280::Status status = bme.lastMeasurementStatus();
+    if (status.inProgress()) {
+      return;
+    }
+    capturePending = false;
+    BME280::Measurement sample{};
+    if (status.ok()) {
+      status = bme.getMeasurement(sample);
+    }
+    if (!status.ok()) {
+      publishBmeFault(status);
+      return;
+    }
+    if (sample.temperatureValid) publishTemperature(sample.temperatureC);
+    if (sample.pressureValid) publishPressure(sample.pressurePa);
+    if (sample.humidityValid) publishHumidity(sample.humidityPct);
+  }
+};
+
+void assertCaptureCancelled(const BME280::BME280& dev) {
+  SettingsSnapshot snapshot{};
+  TEST_ASSERT_TRUE(dev.getSettings(snapshot).ok());
+  TEST_ASSERT_FALSE(snapshot.measurementRequested);
+  TEST_ASSERT_FALSE(snapshot.measurementReady);
+  TEST_ASSERT_EQUAL_UINT32(0, snapshot.measurementStartMs);
+  TEST_ASSERT_EQUAL_STRING("CANCELLED", snapshot.lastMeasurementStatus.msg);
+  TEST_ASSERT_TRUE(dev.lastMeasurementStatus().is(Err::CANCELLED));
+  TEST_ASSERT_EQUAL_INT32(0, dev.lastMeasurementStatus().detail);
+}
+
+const Mode captureModes[] = {Mode::FORCED, Mode::NORMAL};
+
+void beginPendingCapture(CaptureOwner& owner, Mode mode, bool seedSample = false) {
+  setBoschSyntheticCalibration(owner.bus);
+  setRawSample(owner.bus, 416000, 520000, 31000);
+  Config cfg = makeConfig(owner.bus);
+  cfg.mode = mode;
+  TEST_ASSERT_TRUE(owner.bme.begin(cfg).ok());
+  if (seedSample) {
+    CaptureOwner prior{owner.bme, owner.bus};
+    prior.serviceCapture(true);
+    owner.bus.nowMs += 2000;
+    prior.serviceCapture(false);
+    TEST_ASSERT_EQUAL_UINT32(3, prior.publications);
+    TEST_ASSERT_EQUAL_UINT32(1, owner.bme.sampleSequence());
+  }
+  owner.serviceCapture(true);
+  TEST_ASSERT_TRUE(owner.capturePending);
+  TEST_ASSERT_TRUE(owner.bme.lastMeasurementStatus().inProgress());
+}
+
+void assertCaptureFault(CaptureOwner& owner, Err expected) {
+  BME280::BME280& dev = owner.bme;
+  const uint32_t calls = totalBusCalls(owner.bus);
+  SettingsSnapshot snapshot{};
+  TEST_ASSERT_TRUE(dev.getSettings(snapshot).ok());
+  TEST_ASSERT_FALSE(snapshot.measurementRequested);
+  TEST_ASSERT_FALSE(snapshot.measurementReady);
+  TEST_ASSERT_TRUE(snapshot.lastMeasurementStatus.is(expected));
+  owner.serviceCapture(false);
+  TEST_ASSERT_FALSE(owner.capturePending);
+  TEST_ASSERT_EQUAL_UINT32(1, owner.faults);
+  TEST_ASSERT_TRUE(owner.fault.is(expected));
+  TEST_ASSERT_EQUAL_INT32(0, owner.fault.detail);
+  for (int i = 0; i < 2; ++i) {
+    owner.bus.nowMs += 2000;
+    dev.tick(owner.bus.nowMs);
+    owner.serviceCapture(false);
+    TEST_ASSERT_EQUAL_UINT32(calls, totalBusCalls(owner.bus));
+    TEST_ASSERT_FALSE(dev.measurementReady());
+    TEST_ASSERT_TRUE(dev.lastMeasurementStatus().is(expected));
+    TEST_ASSERT_EQUAL_UINT32(1, owner.faults);
+    TEST_ASSERT_EQUAL_UINT32(0, owner.publications);
+  }
+}
+
+void assertCapturePublished(CaptureOwner& owner, uint32_t sequence = 1) {
+  BME280::BME280& dev = owner.bme;
+  const unsigned faults = owner.faults;
+  setRawSample(owner.bus, 415148, 519888, 30000);
+  if (!owner.capturePending) {
+    owner.serviceCapture(true);
+  }
+  TEST_ASSERT_TRUE(owner.capturePending);
+  SettingsSnapshot snapshot{};
+  TEST_ASSERT_TRUE(dev.getSettings(snapshot).ok());
+  TEST_ASSERT_TRUE(snapshot.measurementRequested);
+  TEST_ASSERT_FALSE(snapshot.measurementReady);
+  TEST_ASSERT_TRUE(dev.lastMeasurementStatus().inProgress());
+  owner.bus.nowMs += 2000;
+  owner.serviceCapture(false);
+  TEST_ASSERT_FALSE(owner.capturePending);
+  TEST_ASSERT_TRUE(dev.lastMeasurementStatus().ok());
+  TEST_ASSERT_EQUAL_UINT32(faults, owner.faults);
+  TEST_ASSERT_EQUAL_UINT32(3, owner.publications);
+  TEST_ASSERT_FLOAT_WITHIN(0.001f, 25.08f, owner.published.temperatureC);
+  TEST_ASSERT_FLOAT_WITHIN(0.1f, 100653.0f, owner.published.pressurePa);
+  TEST_ASSERT_FLOAT_WITHIN(0.001f, 50.72363f, owner.published.humidityPct);
+  TEST_ASSERT_EQUAL_UINT32(sequence, dev.sampleSequence());
+  RawSample raw{};
+  TEST_ASSERT_TRUE(dev.getRawSample(raw).ok());
+  TEST_ASSERT_EQUAL_INT32(415148, raw.adcP);
+  TEST_ASSERT_EQUAL_INT32(519888, raw.adcT);
+  TEST_ASSERT_EQUAL_INT32(30000, raw.adcH);
+}
+
+using SettingsChange = Status (*)(BME280::BME280&);
+const SettingsChange settingsChanges[] = {
+    [](BME280::BME280& dev) { return dev.setOversamplingT(Oversampling::X2); },
+    [](BME280::BME280& dev) { return dev.setOversamplingP(Oversampling::X4); },
+    [](BME280::BME280& dev) { return dev.setOversamplingH(Oversampling::X8); },
+    [](BME280::BME280& dev) { return dev.setFilter(Filter::X2); },
+    [](BME280::BME280& dev) { return dev.setStandby(Standby::MS_250); },
+    [](BME280::BME280& dev) {
+      return dev.setMode(dev.sensorSettings().mode == Mode::FORCED
+          ? Mode::NORMAL : Mode::FORCED);
+    },
+    [](BME280::BME280& dev) { return dev.setMode(Mode::SLEEP); },
+    [](BME280::BME280& dev) { return dev.recover(); },
+};
+
+using StartRecovery = Status (BME280::BME280::*)();
+
+void checkReplacedCapture(JobKind kind, Status (*start)(BME280::BME280&)) {
+  const bool init = kind == JobKind::INIT;
+  const bool seedSample = init || kind == JobKind::APPLY_CONFIG;
+  enum class Step { START, AFTER_CALLBACK, MEASURING, WRITE_TIMEOUT, READY_TIMEOUT,
+                    ID_MISMATCH, SLEEP_NACK, NVM_WAIT };
+  struct Scenario {
+    JobState outcome;
+    Step step;
+  };
+  const Scenario scenarios[] = {
+      {JobState::DONE, Step::START}, {JobState::DONE, Step::AFTER_CALLBACK},
+      {JobState::DONE, Step::MEASURING},
+      {JobState::CANCELLED, Step::START}, {JobState::CANCELLED, Step::AFTER_CALLBACK},
+      {JobState::TIMED_OUT, Step::START}, {JobState::TIMED_OUT, Step::AFTER_CALLBACK},
+      {JobState::FAILED, Step::START}, {JobState::FAILED, Step::AFTER_CALLBACK},
+      {JobState::FAILED, Step::WRITE_TIMEOUT}, {JobState::FAILED, Step::READY_TIMEOUT},
+      {JobState::FAILED, Step::ID_MISMATCH}, {JobState::FAILED, Step::SLEEP_NACK},
+      {JobState::DONE, Step::NVM_WAIT},
+  };
+  for (Mode mode : captureModes) {
+    for (const Scenario& scenario : scenarios) {
+      const Step step = scenario.step;
+      if (!init && (step == Step::ID_MISMATCH || step == Step::SLEEP_NACK ||
+                    step == Step::NVM_WAIT)) {
+        continue;
+      }
+      FakeBus bus;
+      BME280::BME280 dev;
+      CaptureOwner owner{dev, bus};
+      beginPendingCapture(owner, mode, seedSample);
+      SampleEnvelope prior{};
+      if (seedSample) {
+        TEST_ASSERT_TRUE(dev.getSampleEnvelope(prior).ok());
+      }
+      const uint32_t calls = totalBusCalls(bus);
+      const uint8_t writes = bus.writeLogLen;
+      TEST_ASSERT_TRUE(start(dev).inProgress());
+      TEST_ASSERT_TRUE(dev.jobKind() == kind);
+      TEST_ASSERT_EQUAL_UINT32(calls, totalBusCalls(bus));
+      assertCaptureCancelled(dev);
+      TEST_ASSERT_TRUE(dev.conversionState() == (!init && mode == Mode::FORCED
+          ? ConversionState::UNKNOWN_AFTER_TRIGGER_ERROR : ConversionState::IDLE));
+      TEST_ASSERT_TRUE(dev.begin(makeConfig(bus)).is(Err::BUSY));
+      TEST_ASSERT_TRUE(dev.startInitJob(makeConfig(bus)).is(Err::BUSY));
+      assertCaptureCancelled(dev);
+
+      // Observe the cancellation either during the job or after its result.
+      const bool pollFirst = step == Step::AFTER_CALLBACK;
+      if (pollFirst) {
+        TEST_ASSERT_TRUE(pollWithBudget(dev, bus, 1).status.inProgress());
+        TEST_ASSERT_EQUAL_UINT32(calls + 1u, totalBusCalls(bus));
+        owner.serviceCapture(false);
+        TEST_ASSERT_FALSE(owner.capturePending);
+        TEST_ASSERT_EQUAL_UINT32(calls + 1u, totalBusCalls(bus));
+      }
+
+      JobPollResult result{};
+      if (scenario.outcome == JobState::DONE) {
+        if (pollFirst || step == Step::MEASURING || step == Step::NVM_WAIT) {
+          const int waits = pollFirst ? 3 : 1;
+          if (step != Step::NVM_WAIT) {
+            pollUntilPhase(dev, bus, JobPhase::APPLY_WAIT_AFTER_SLEEP);
+            bus.measuringStatusReadsRemaining = waits;
+          } else {
+            pollUntilPhase(dev, bus, JobPhase::NVM_POLL);
+            bus.imUpdateStatusReadsRemaining = 1;
+          }
+          for (int i = 0; i < waits; ++i) {
+            TEST_ASSERT_TRUE(pollWithBudget(dev, bus, 1).state == JobState::WAITING);
+            assertCaptureCancelled(dev);
+          }
+        }
+        result = pollUntilTerminal(dev, bus, 1);
+        TEST_ASSERT_TRUE(result.status.ok());
+        TEST_ASSERT_TRUE(dev.conversionState() == ConversionState::IDLE);
+      } else if (step == Step::WRITE_TIMEOUT) {
+        bus.failWriteAfterEffectOnCall = bus.writeCalls + 1;
+        bus.writeError = TransportResult::Error(TransportErr::TIMEOUT, -82);
+        result = pollUntilTerminal(dev, bus, 1);
+        TEST_ASSERT_TRUE(result.status.is(Err::I2C_TIMEOUT));
+        TEST_ASSERT_EQUAL_INT32(-82, result.status.detail);
+      } else if (step == Step::READY_TIMEOUT) {
+        pollUntilPhase(dev, bus, JobPhase::APPLY_WAIT_AFTER_SLEEP);
+        bus.measuringStatusReadsRemaining = 2;
+        TEST_ASSERT_TRUE(pollWithBudget(dev, bus, 1).state == JobState::WAITING);
+        bus.nowMs += 2000;
+        result = pollWithBudget(dev, bus, 1);
+        TEST_ASSERT_TRUE(result.status.is(Err::TIMEOUT));
+      } else if (step == Step::ID_MISMATCH) {
+        bus.chipId = 0x58;
+        result = pollWithBudget(dev, bus, 1);
+        bus.chipId = 0x60;
+        TEST_ASSERT_TRUE(result.status.is(Err::CHIP_ID_MISMATCH));
+        TEST_ASSERT_EQUAL_INT32(0x58, result.status.detail);
+      } else if (scenario.outcome == JobState::FAILED) {
+        if (pollFirst) {
+          pollUntilPhase(dev, bus, JobPhase::APPLY_WAIT_AFTER_SLEEP);
+        } else if (step == Step::SLEEP_NACK) {
+          pollUntilPhase(dev, bus, JobPhase::APPLY_CTRL_MEAS_SLEEP);
+        }
+        bus.deviceAddress = 0x77;
+        result = pollWithBudget(dev, bus, 1);
+        bus.deviceAddress = 0x76;
+        TEST_ASSERT_TRUE(result.status.is(init && step == Step::START
+            ? Err::DEVICE_NOT_FOUND : Err::I2C_NACK_ADDR));
+      } else {
+        const bool expired = scenario.outcome == JobState::TIMED_OUT;
+        const Err expected = expired ? Err::DEADLINE_EXPIRED : Err::CANCELLED;
+        const CancelReason reason = expired ? CancelReason::DEADLINE_EXPIRED
+                                            : CancelReason::OWNER_REQUEST;
+        TEST_ASSERT_TRUE(dev.cancelJob(reason).is(expected));
+        assertCaptureCancelled(dev);
+        result = pollWithBudget(dev, bus, 0);
+        TEST_ASSERT_TRUE(result.status.is(expected));
+        TEST_ASSERT_TRUE(pollWithBudget(dev, bus, 0).state == JobState::IDLE);
+        TEST_ASSERT_EQUAL_UINT32(calls + (pollFirst ? 1u : 0u), totalBusCalls(bus));
+      }
+      TEST_ASSERT_TRUE(result.state == scenario.outcome);
+      assertCaptureCancelled(dev);
+      assertCaptureFault(owner, Err::CANCELLED);
+
+      const bool done = scenario.outcome == JobState::DONE;
+      const bool needsResync = !done && bus.writeLogLen != writes;
+      const bool needsBegin = init && !done;
+      TEST_ASSERT_EQUAL(needsResync, dev.hardwareConfigDirty());
+      TEST_ASSERT_TRUE(dev.configSyncState() == (needsResync || needsBegin
+          ? ConfigSyncState::RESYNC_REQUIRED : ConfigSyncState::SYNCHRONIZED));
+      TEST_ASSERT_TRUE(dev.calibrationState() == (needsBegin || (!done && bus.softResetCount)
+          ? CalibrationState::INVALID : CalibrationState::VALID));
+      TEST_ASSERT_EQUAL_UINT32(done ? 2 : 1, dev.configGeneration());
+      if (init || !seedSample) {
+        TEST_ASSERT_FALSE(dev.hasSample());
+        TEST_ASSERT_EQUAL_UINT32(0, dev.sampleSequence());
+      } else {
+        SampleEnvelope retained{};
+        TEST_ASSERT_TRUE(dev.getSampleEnvelope(retained).ok());
+        assertSampleEnvelopeEqual(prior, retained);
+      }
+      if (needsBegin) {
+        TEST_ASSERT_FALSE(dev.isInitialized());
+        Config cfg = makeConfig(bus);
+        cfg.mode = mode;
+        TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+      } else if (needsResync) {
+        TEST_ASSERT_TRUE(dev.startResyncJob().inProgress());
+        TEST_ASSERT_TRUE(pollUntilTerminal(dev, bus, 1).state == JobState::DONE);
+      }
+      TEST_ASSERT_TRUE(dev.configSyncState() == ConfigSyncState::SYNCHRONIZED);
+      assertCaptureCancelled(dev);
+      assertCapturePublished(owner, seedSample ? 2 : 1);
+    }
+  }
+}
+
 }  // namespace
 
 
@@ -2561,6 +2879,572 @@ void test_apply_settings_failure_at_each_write_keeps_desired_dirty() {
   }
 }
 
+void test_resync_job_replaces_pending_capture() {
+  checkReplacedCapture(JobKind::RESYNC, [](BME280::BME280& dev) {
+    return dev.startResyncJob();
+  });
+}
+
+void test_recovery_alias_replaces_pending_capture() {
+  checkReplacedCapture(JobKind::RESYNC, [](BME280::BME280& dev) {
+    return dev.startRecoveryJob();
+  });
+}
+
+void test_soft_reset_job_replaces_pending_capture() {
+  checkReplacedCapture(JobKind::SOFT_RESET, [](BME280::BME280& dev) {
+    return dev.startSoftResetJob();
+  });
+}
+
+void test_apply_config_job_replaces_pending_capture() {
+  checkReplacedCapture(JobKind::APPLY_CONFIG, [](BME280::BME280& dev) {
+    return dev.startApplyConfigJob();
+  });
+}
+
+void test_apply_settings_job_replaces_pending_capture() {
+  checkReplacedCapture(JobKind::APPLY_CONFIG, [](BME280::BME280& dev) {
+    SensorSettings settings = dev.sensorSettings();
+    settings.filter = Filter::X4;
+    return dev.startApplySettingsJob(settings);
+  });
+}
+
+void test_init_job_replaces_pending_capture() {
+  checkReplacedCapture(JobKind::INIT, [](BME280::BME280& dev) {
+    const Config cfg = dev.getConfig();
+    return dev.startInitJob(cfg);
+  });
+}
+
+void test_setters_and_recover_replace_pending_capture() {
+  for (Mode mode : captureModes) {
+    for (auto change : settingsChanges) {
+      FakeBus bus;
+      BME280::BME280 dev;
+      CaptureOwner owner{dev, bus};
+      beginPendingCapture(owner, mode, true);
+      bus.nowMs += 2000;
+      TEST_ASSERT_TRUE(change(dev).ok());
+      assertCaptureCancelled(dev);
+      assertCaptureFault(owner, Err::CANCELLED);
+      TEST_ASSERT_FALSE(dev.hasSample());
+      if (dev.sensorSettings().mode == Mode::SLEEP) {
+        TEST_ASSERT_TRUE(dev.setMode(mode).ok());
+        assertCaptureCancelled(dev);
+      }
+      assertCapturePublished(owner, 2);
+    }
+  }
+}
+
+void test_reset_attempt_replaces_pending_capture() {
+  const Err outcomes[] = {Err::I2C_NACK_ADDR, Err::OK, Err::I2C_TIMEOUT};
+  for (Mode mode : captureModes) {
+    for (Err expected : outcomes) {
+      FakeBus bus;
+      BME280::BME280 dev;
+      CaptureOwner owner{dev, bus};
+      beginPendingCapture(owner, mode, true);
+      if (expected == Err::I2C_NACK_ADDR) {
+        bus.writeErrorRemaining = 1;
+        bus.writeError = TransportResult::Error(TransportErr::NACK_ADDRESS, -91);
+      } else if (expected == Err::I2C_TIMEOUT) {
+        bus.failWriteAfterEffectOnCall = bus.writeCalls + 1;
+        bus.writeError = TransportResult::Error(TransportErr::TIMEOUT, -92);
+      }
+      const Status reset = dev.softReset();
+      TEST_ASSERT_TRUE(reset.is(expected));
+      TEST_ASSERT_EQUAL_INT32(expected == Err::I2C_NACK_ADDR ? -91 :
+                              expected == Err::I2C_TIMEOUT ? -92 : 0, reset.detail);
+      TEST_ASSERT_EQUAL_UINT32(expected == Err::I2C_NACK_ADDR ? 0 : 1, bus.softResetCount);
+      assertCaptureCancelled(dev);
+      assertCaptureFault(owner, Err::CANCELLED);
+      TEST_ASSERT_FALSE(dev.hasSample());
+      if (expected == Err::I2C_TIMEOUT) {
+        TEST_ASSERT_TRUE(dev.configSyncState() == ConfigSyncState::RESYNC_REQUIRED);
+        TEST_ASSERT_TRUE(dev.calibrationState() == CalibrationState::INVALID);
+        TEST_ASSERT_TRUE(dev.recover().ok());
+        assertCaptureCancelled(dev);
+      }
+      TEST_ASSERT_TRUE(dev.configSyncState() == ConfigSyncState::SYNCHRONIZED);
+      TEST_ASSERT_TRUE(dev.calibrationState() == CalibrationState::VALID);
+      assertCapturePublished(owner, 2);
+    }
+  }
+}
+
+void test_reinitialization_replaces_pending_capture() {
+  enum class Attempt { BEGIN, BAD_BEGIN, BAD_INIT, READ_TIMEOUT, WRONG_ID, SLEEP_NACK };
+  struct Scenario {
+    Attempt attempt;
+    Err expected;
+    int32_t detail;
+  };
+  const Scenario scenarios[] = {
+      {Attempt::BEGIN, Err::OK, 0},
+      {Attempt::BAD_BEGIN, Err::INVALID_CONFIG, 0},
+      {Attempt::BAD_INIT, Err::INVALID_CONFIG, 0},
+      {Attempt::READ_TIMEOUT, Err::I2C_TIMEOUT, -93},
+      {Attempt::WRONG_ID, Err::CHIP_ID_MISMATCH, 0x58},
+      {Attempt::SLEEP_NACK, Err::DEVICE_NOT_FOUND, -94},
+  };
+  for (Mode mode : captureModes) {
+    for (const Scenario& scenario : scenarios) {
+      FakeBus bus;
+      BME280::BME280 dev;
+      CaptureOwner owner{dev, bus};
+      beginPendingCapture(owner, mode, true);
+      const Config prior = dev.getConfig();
+      Config cfg = prior;
+      const uint32_t calls = totalBusCalls(bus);
+      switch (scenario.attempt) {
+        case Attempt::BEGIN: break;
+        case Attempt::BAD_BEGIN:
+        case Attempt::BAD_INIT: cfg.i2cTimeoutMs = 0; break;
+        case Attempt::READ_TIMEOUT:
+          bus.readErrorRemaining = 1;
+          bus.readError = TransportResult::Error(TransportErr::TIMEOUT, -93);
+          break;
+        case Attempt::WRONG_ID: bus.chipId = 0x58; break;
+        case Attempt::SLEEP_NACK:
+          bus.writeErrorRemaining = 1;
+          bus.writeError = TransportResult::Error(TransportErr::NACK_ADDRESS, -94);
+          break;
+      }
+      const Status result = scenario.attempt == Attempt::BAD_INIT
+          ? dev.startInitJob(cfg) : dev.begin(cfg);
+      TEST_ASSERT_TRUE(result.is(scenario.expected));
+      TEST_ASSERT_EQUAL_INT32(scenario.detail, result.detail);
+      TEST_ASSERT_EQUAL(result.ok(), dev.isInitialized());
+      if (scenario.expected == Err::INVALID_CONFIG) {
+        TEST_ASSERT_EQUAL_UINT32(calls, totalBusCalls(bus));
+        TEST_ASSERT_NULL(dev.getConfig().i2cUser);
+      }
+      assertCaptureCancelled(dev);
+      assertCaptureFault(owner, Err::CANCELLED);
+      TEST_ASSERT_FALSE(dev.hasSample());
+      if (!result.ok()) {
+        bus.chipId = 0x60;
+        TEST_ASSERT_TRUE(dev.begin(prior).ok());
+        assertCaptureCancelled(dev);
+      }
+      assertCapturePublished(owner, 2);
+    }
+  }
+}
+
+void test_first_transfer_nack_preserves_pending_capture() {
+  for (Mode mode : captureModes) {
+    for (auto change : settingsChanges) {
+      FakeBus bus;
+      BME280::BME280 dev;
+      CaptureOwner owner{dev, bus};
+      beginPendingCapture(owner, mode);
+      const uint32_t calls = totalBusCalls(bus);
+      bus.deviceAddress = 0x77;
+      const Status result = change(dev);
+      bus.deviceAddress = 0x76;
+      TEST_ASSERT_TRUE(result.is(Err::I2C_NACK_ADDR));
+      TEST_ASSERT_EQUAL_INT32(0x76, result.detail);
+      TEST_ASSERT_EQUAL_UINT32(calls + 1, totalBusCalls(bus));
+      TEST_ASSERT_TRUE(dev.lastMeasurementStatus().inProgress());
+      TEST_ASSERT_FALSE(dev.hardwareConfigDirty());
+      assertCapturePublished(owner);
+    }
+  }
+}
+
+void test_rejected_jobs_preserve_pending_capture() {
+  for (Mode mode : captureModes) {
+    FakeBus bus;
+    BME280::BME280 dev;
+    CaptureOwner owner{dev, bus};
+    beginPendingCapture(owner, mode);
+    const uint32_t calls = totalBusCalls(bus);
+    SensorSettings settings = dev.sensorSettings();
+    settings.filter = static_cast<Filter>(0xFF);
+    TEST_ASSERT_TRUE(dev.startApplySettingsJob(settings).is(Err::INVALID_PARAM));
+    TEST_ASSERT_TRUE(dev.lastMeasurementStatus().inProgress());
+    const Status forced = dev.startForcedMeasurementJob();
+    TEST_ASSERT_TRUE(forced.is(mode == Mode::FORCED ? Err::BUSY : Err::INVALID_PARAM));
+    TEST_ASSERT_EQUAL_UINT32(calls, totalBusCalls(bus));
+    TEST_ASSERT_TRUE(dev.lastMeasurementStatus().inProgress());
+    assertCapturePublished(owner);
+  }
+}
+
+void test_uncertain_device_cancels_pending_capture() {
+  enum class Cause { SECOND_TRANSFER, AMBIGUOUS_WRITE, WRONG_ID, INVALIDATE, DIAGNOSTIC };
+  const Cause causes[] = {Cause::SECOND_TRANSFER, Cause::AMBIGUOUS_WRITE,
+                          Cause::WRONG_ID, Cause::INVALIDATE, Cause::DIAGNOSTIC};
+  const bool recoveryOrders[] = {true, false};
+  for (Mode mode : captureModes) {
+    for (Cause cause : causes) {
+      for (bool recoverFirst : recoveryOrders) {
+        FakeBus bus;
+        BME280::BME280 dev;
+        CaptureOwner owner{dev, bus};
+        beginPendingCapture(owner, mode);
+        const uint32_t calls = totalBusCalls(bus);
+        Status result{};
+        switch (cause) {
+          case Cause::SECOND_TRANSFER:
+            bus.readErrorRemaining = 1;
+            bus.readError = TransportResult::Error(TransportErr::NACK_ADDRESS, -95);
+            result = dev.setFilter(Filter::X2);
+            TEST_ASSERT_TRUE(result.is(Err::I2C_NACK_ADDR));
+            TEST_ASSERT_EQUAL_INT32(-95, result.detail);
+            TEST_ASSERT_EQUAL_UINT32(calls + 2, totalBusCalls(bus));
+            break;
+          case Cause::AMBIGUOUS_WRITE:
+            bus.failWriteAfterEffectOnCall = bus.writeCalls + 1;
+            bus.writeError = TransportResult::Error(TransportErr::TIMEOUT, -96);
+            result = dev.setFilter(Filter::X2);
+            TEST_ASSERT_TRUE(result.is(Err::I2C_TIMEOUT));
+            TEST_ASSERT_EQUAL_INT32(-96, result.detail);
+            break;
+          case Cause::WRONG_ID:
+            bus.chipId = 0x58;
+            result = dev.recover();
+            TEST_ASSERT_TRUE(result.is(Err::CHIP_ID_MISMATCH));
+            TEST_ASSERT_EQUAL_INT32(0x58, result.detail);
+            bus.chipId = cmd::CHIP_ID_BME280;
+            break;
+          case Cause::INVALIDATE:
+            TEST_ASSERT_TRUE(dev.invalidateDeviceState().ok());
+            break;
+          case Cause::DIAGNOSTIC:
+            TEST_ASSERT_TRUE(dev.writeRegister(0xF5, 0).ok());
+            break;
+        }
+        TEST_ASSERT_TRUE(dev.configSyncState() == ConfigSyncState::RESYNC_REQUIRED);
+        TEST_ASSERT_FALSE(dev.hasSample());
+        if (!recoverFirst) {
+          assertCaptureCancelled(dev);
+          assertCaptureFault(owner, Err::CANCELLED);
+          assertMeasurementBlockedByResyncWithoutI2c(dev, bus);
+        }
+        TEST_ASSERT_TRUE(dev.recover().ok());
+        TEST_ASSERT_TRUE(dev.configSyncState() == ConfigSyncState::SYNCHRONIZED);
+        if (recoverFirst) {
+          assertCaptureCancelled(dev);
+          assertCaptureFault(owner, Err::CANCELLED);
+        }
+        TEST_ASSERT_FALSE(dev.hasSample());
+        assertCapturePublished(owner);
+      }
+    }
+  }
+}
+
+void test_refused_measurement_starts_replace_cancellation() {
+  const bool stagedStarts[] = {false, true};
+  for (bool staged : stagedStarts) {
+    const auto start = [staged](BME280::BME280& dev) {
+      return staged ? dev.startForcedMeasurementJob() : dev.requestMeasurement();
+    };
+    const auto assertResyncRequired = [&](BME280::BME280& dev, const FakeBus& bus) {
+      const uint32_t calls = totalBusCalls(bus);
+      TEST_ASSERT_TRUE(start(dev).is(Err::RESYNC_REQUIRED));
+      TEST_ASSERT_TRUE(dev.lastMeasurementStatus().is(Err::RESYNC_REQUIRED));
+      TEST_ASSERT_EQUAL_UINT32(calls, totalBusCalls(bus));
+    };
+
+    // Admission precedes the device state checks.
+    {
+      FakeBus bus;
+      BME280::BME280 dev;
+      CaptureOwner owner{dev, bus};
+      beginPendingCapture(owner, Mode::FORCED);
+      TEST_ASSERT_TRUE(dev.startSoftResetJob().inProgress());
+      TEST_ASSERT_TRUE(pollWithBudget(dev, bus, 1).status.inProgress());
+      TEST_ASSERT_EQUAL_UINT32(1, bus.softResetCount);
+      TEST_ASSERT_TRUE(dev.calibrationState() == CalibrationState::INVALID);
+      assertCaptureCancelled(dev);
+      const uint32_t calls = totalBusCalls(bus);
+      assertBusyReason(start(dev), BusyReason::STAGED_JOB_ACTIVE);
+      assertCaptureCancelled(dev);
+      TEST_ASSERT_EQUAL_UINT32(calls, totalBusCalls(bus));
+
+      const Status cancelled = dev.cancelJob(CancelReason::DEADLINE_EXPIRED);
+      TEST_ASSERT_TRUE(cancelled.is(Err::DEADLINE_EXPIRED));
+      TEST_ASSERT_TRUE(dev.configSyncState() == ConfigSyncState::RESYNC_REQUIRED);
+      assertBusyReason(start(dev), BusyReason::TERMINAL_RESULT_PENDING);
+      assertCaptureCancelled(dev);
+      const JobPollResult terminal = pollWithBudget(dev, bus, 0);
+      TEST_ASSERT_TRUE(terminal.state == JobState::TIMED_OUT);
+      TEST_ASSERT_TRUE(terminal.status.is(Err::DEADLINE_EXPIRED));
+      TEST_ASSERT_EQUAL_UINT32(calls, totalBusCalls(bus));
+      assertCaptureCancelled(dev);
+      assertResyncRequired(dev, bus);
+    }
+
+    {
+      FakeBus bus;
+      BME280::BME280 dev;
+      CaptureOwner owner{dev, bus};
+      beginPendingCapture(owner, Mode::FORCED);
+      const uint32_t calls = totalBusCalls(bus);
+      dev.end();
+      assertCaptureCancelled(dev);
+      TEST_ASSERT_TRUE(start(dev).is(Err::NOT_INITIALIZED));
+      TEST_ASSERT_TRUE(dev.lastMeasurementStatus().is(
+          staged ? Err::CANCELLED : Err::NOT_INITIALIZED));
+      TEST_ASSERT_EQUAL_UINT32(calls, totalBusCalls(bus));
+    }
+
+    {
+      FakeBus bus;
+      BME280::BME280 dev;
+      CaptureOwner owner{dev, bus};
+      beginPendingCapture(owner, Mode::FORCED);
+      TEST_ASSERT_TRUE(dev.invalidateDeviceState().ok());
+      assertCaptureCancelled(dev);
+      assertCaptureFault(owner, Err::CANCELLED);
+      assertResyncRequired(dev, bus);
+      bus.readErrorRemaining = 1;
+      bus.readError = TransportResult::Error(TransportErr::TIMEOUT, -97);
+      TEST_ASSERT_TRUE(dev.recover().is(Err::I2C_TIMEOUT));
+      TEST_ASSERT_TRUE(dev.calibrationState() == CalibrationState::INVALID);
+      assertResyncRequired(dev, bus);
+      TEST_ASSERT_TRUE(dev.recover().ok());
+      assertCapturePublished(owner);
+    }
+
+    // Applying settings alone cannot reload calibration.
+    const bool stagedRecoveries[] = {true, false};
+    for (bool stagedRecovery : stagedRecoveries) {
+      FakeBus bus;
+      BME280::BME280 dev;
+      CaptureOwner owner{dev, bus};
+      // Start with the default image so a stale cache cannot pass the reload check.
+      TEST_ASSERT_TRUE(dev.begin(makeConfig(bus)).ok());
+      owner.serviceCapture(true);
+      TEST_ASSERT_TRUE(owner.capturePending);
+      TEST_ASSERT_TRUE(dev.invalidateDeviceState().ok());
+      TEST_ASSERT_TRUE(dev.startApplyConfigJob().inProgress());
+      TEST_ASSERT_TRUE(pollUntilTerminal(dev, bus, 1).state == JobState::DONE);
+      assertCaptureCancelled(dev);
+      TEST_ASSERT_TRUE(dev.configSyncState() == ConfigSyncState::SYNCHRONIZED);
+      TEST_ASSERT_TRUE(dev.calibrationState() == CalibrationState::INVALID);
+      assertCaptureFault(owner, Err::CANCELLED);
+      assertResyncRequired(dev, bus);
+
+      setBoschSyntheticCalibration(bus);
+      if (stagedRecovery) {
+        TEST_ASSERT_TRUE(dev.startResyncJob().inProgress());
+        TEST_ASSERT_TRUE(pollUntilTerminal(dev, bus, 1).state == JobState::DONE);
+      } else {
+        TEST_ASSERT_TRUE(dev.recover().ok());
+      }
+      TEST_ASSERT_TRUE(dev.configSyncState() == ConfigSyncState::SYNCHRONIZED);
+      TEST_ASSERT_TRUE(dev.calibrationState() == CalibrationState::VALID);
+      Calibration reloaded{};
+      TEST_ASSERT_TRUE(dev.getCalibration(reloaded).ok());
+      TEST_ASSERT_EQUAL_UINT16(27504, reloaded.digT1);
+      TEST_ASSERT_EQUAL_UINT16(36477, reloaded.digP1);
+      assertCapturePublished(owner);
+      TEST_ASSERT_TRUE(dev.sampleFreshness() == SampleFreshness::FRESH);
+    }
+  }
+
+  // With valid calibration, a verified apply is enough.
+  FakeBus bus;
+  BME280::BME280 dev;
+  CaptureOwner owner{dev, bus};
+  beginPendingCapture(owner, Mode::FORCED);
+  TEST_ASSERT_TRUE(dev.writeRegister(cmd::REG_CONFIG, 0).ok());
+  TEST_ASSERT_TRUE(dev.configSyncState() == ConfigSyncState::RESYNC_REQUIRED);
+  TEST_ASSERT_TRUE(dev.calibrationState() == CalibrationState::VALID);
+  TEST_ASSERT_TRUE(dev.startApplyConfigJob().inProgress());
+  TEST_ASSERT_TRUE(pollUntilTerminal(dev, bus, 1).state == JobState::DONE);
+  TEST_ASSERT_TRUE(dev.configSyncState() == ConfigSyncState::SYNCHRONIZED);
+  TEST_ASSERT_TRUE(dev.calibrationState() == CalibrationState::VALID);
+  assertCaptureFault(owner, Err::CANCELLED);
+  assertCapturePublished(owner);
+}
+
+void test_end_preserves_one_fault_for_pending_capture() {
+  enum class Point { DIRECT, TWICE, ADMITTED, POLLED, RETAINED, DONE };
+  const Point points[] = {Point::DIRECT, Point::TWICE, Point::ADMITTED,
+                          Point::POLLED, Point::RETAINED, Point::DONE};
+  for (Mode mode : captureModes) {
+    for (Point point : points) {
+      FakeBus bus;
+      BME280::BME280 dev;
+      CaptureOwner owner{dev, bus};
+      beginPendingCapture(owner, mode, true);
+      const Config cfg = dev.getConfig();
+      if (point != Point::DIRECT && point != Point::TWICE) {
+        TEST_ASSERT_TRUE(dev.startResyncJob().inProgress());
+        if (point == Point::POLLED) {
+          TEST_ASSERT_TRUE(pollWithBudget(dev, bus, 1).status.inProgress());
+        } else if (point == Point::RETAINED) {
+          TEST_ASSERT_TRUE(dev.cancelJob(CancelReason::OWNER_REQUEST).is(Err::CANCELLED));
+        } else if (point == Point::DONE) {
+          TEST_ASSERT_TRUE(pollUntilTerminal(dev, bus, 1).state == JobState::DONE);
+        }
+        assertCaptureCancelled(dev);
+      }
+      const uint32_t calls = totalBusCalls(bus);
+      dev.end();
+      if (point != Point::DIRECT) {
+        assertCaptureCancelled(dev);
+        dev.end();
+      }
+      TEST_ASSERT_FALSE(dev.isInitialized());
+      TEST_ASSERT_NULL(dev.getConfig().i2cUser);
+      TEST_ASSERT_TRUE(dev.getConfig().i2cWrite == nullptr);
+      TEST_ASSERT_TRUE(dev.getConfig().i2cWriteRead == nullptr);
+      TEST_ASSERT_TRUE(dev.jobKind() == JobKind::NONE);
+      TEST_ASSERT_TRUE(pollWithBudget(dev, bus, 1).state == JobState::IDLE);
+      TEST_ASSERT_FALSE(dev.hasSample());
+      TEST_ASSERT_EQUAL_UINT32(calls, totalBusCalls(bus));
+      assertCaptureCancelled(dev);
+      assertCaptureFault(owner, Err::CANCELLED);
+      TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+      assertCaptureCancelled(dev);
+      assertCapturePublished(owner);
+    }
+  }
+}
+
+void test_late_owner_sees_cancellation_until_the_next_capture() {
+  for (Mode mode : captureModes) {
+    FakeBus bus;
+    BME280::BME280 dev;
+    CaptureOwner owner{dev, bus};
+    beginPendingCapture(owner, mode);
+    const Config cfg = dev.getConfig();
+    TEST_ASSERT_TRUE(dev.startResyncJob().inProgress());
+    TEST_ASSERT_TRUE(pollUntilTerminal(dev, bus, 1).state == JobState::DONE);
+    assertCaptureCancelled(dev);
+
+    // Repeat the same operations after a new capture to catch stale cancellation.
+    for (int pass = 0; pass < 2; ++pass) {
+      const Err clean = pass == 0 ? Err::CANCELLED : Err::OK;
+      const Err dirty = pass == 0 ? Err::CANCELLED : Err::RESYNC_REQUIRED;
+      TEST_ASSERT_TRUE(dev.setFilter(Filter::X2).ok());
+      TEST_ASSERT_TRUE(dev.lastMeasurementStatus().is(clean));
+      TEST_ASSERT_TRUE(dev.startApplyConfigJob().inProgress());
+      TEST_ASSERT_TRUE(dev.lastMeasurementStatus().is(dirty));
+      TEST_ASSERT_TRUE(pollUntilTerminal(dev, bus, 1).state == JobState::DONE);
+      TEST_ASSERT_TRUE(dev.lastMeasurementStatus().is(dirty));
+      TEST_ASSERT_TRUE(dev.recover().ok());
+      TEST_ASSERT_TRUE(dev.lastMeasurementStatus().is(clean));
+      bus.readErrorRemaining = 1;
+      bus.readError = TransportResult::Error(TransportErr::TIMEOUT, -97);
+      TEST_ASSERT_TRUE(dev.setStandby(Standby::MS_250).is(Err::I2C_TIMEOUT));
+      TEST_ASSERT_TRUE(dev.hardwareConfigDirty());
+      TEST_ASSERT_TRUE(dev.lastMeasurementStatus().is(dirty));
+      dev.end();
+      TEST_ASSERT_TRUE(dev.lastMeasurementStatus().is(clean));
+      dev.end();
+      TEST_ASSERT_TRUE(dev.lastMeasurementStatus().is(clean));
+      TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+      TEST_ASSERT_TRUE(dev.lastMeasurementStatus().is(clean));
+      if (pass == 0) {
+        assertCaptureFault(owner, Err::CANCELLED);
+        assertCapturePublished(owner);
+      }
+    }
+  }
+}
+
+void test_cancelled_forced_job_status_survives_teardown() {
+  FakeBus bus;
+  BME280::BME280 dev;
+  CaptureOwner owner{dev, bus};
+  beginPendingCapture(owner, Mode::FORCED);
+  assertCapturePublished(owner);
+
+  // The staged trigger also sets measurementRequested. Teardown alone
+  // discards that active job without cancelling a requestMeasurement().
+  TEST_ASSERT_TRUE(dev.startForcedMeasurementJob().inProgress());
+  TEST_ASSERT_TRUE(pollWithBudget(dev, bus, 1).phase == JobPhase::FORCE_WAIT_TIME);
+  dev.end();
+  TEST_ASSERT_TRUE(dev.lastMeasurementStatus().ok());
+
+  TEST_ASSERT_TRUE(dev.begin(makeConfig(bus)).ok());
+  TEST_ASSERT_TRUE(dev.startForcedMeasurementJob().inProgress());
+  TEST_ASSERT_TRUE(dev.cancelJob(CancelReason::OWNER_REQUEST).is(Err::CANCELLED));
+  TEST_ASSERT_TRUE(pollWithBudget(dev, bus, 0).state == JobState::CANCELLED);
+  assertCaptureCancelled(dev);
+  TEST_ASSERT_TRUE(dev.invalidateDeviceState().ok());
+  assertCaptureCancelled(dev);
+  TEST_ASSERT_TRUE(dev.recover().ok());
+  assertCaptureCancelled(dev);
+  dev.end();
+  assertCaptureCancelled(dev);
+  TEST_ASSERT_TRUE(dev.begin(makeConfig(bus)).ok());
+  assertCaptureCancelled(dev);
+  TEST_ASSERT_TRUE(dev.startForcedMeasurementJob().inProgress());
+  TEST_ASSERT_TRUE(dev.lastMeasurementStatus().inProgress());
+}
+
+void test_without_pending_capture_apply_setter_and_rebind_keep_prior_behavior() {
+  for (Mode mode : captureModes) {
+    FakeBus bus;
+    BME280::BME280 dev;
+    CaptureOwner owner{dev, bus};
+    beginPendingCapture(owner, mode);
+    assertCapturePublished(owner);
+    const Config cfg = dev.getConfig();
+    TEST_ASSERT_TRUE(dev.startApplySettingsJob(dev.sensorSettings()).inProgress());
+    TEST_ASSERT_TRUE(dev.lastMeasurementStatus().is(Err::RESYNC_REQUIRED));
+    TEST_ASSERT_TRUE(pollUntilTerminal(dev, bus, 1).state == JobState::DONE);
+    TEST_ASSERT_TRUE(dev.lastMeasurementStatus().is(Err::RESYNC_REQUIRED));
+    TEST_ASSERT_TRUE(dev.sampleFreshness() == SampleFreshness::STALE_AFTER_CONFIG_CHANGE);
+    TEST_ASSERT_TRUE(dev.setFilter(Filter::X2).ok());
+    TEST_ASSERT_TRUE(dev.lastMeasurementStatus().ok());
+    TEST_ASSERT_TRUE(dev.sampleFreshness() == SampleFreshness::NONE);
+    dev.end();
+    TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+    TEST_ASSERT_TRUE(dev.lastMeasurementStatus().ok());
+  }
+}
+
+void test_resync_and_reset_without_pending_capture_preserve_sample_status() {
+  const StartRecovery starts[] = {&BME280::BME280::startResyncJob,
+                                  &BME280::BME280::startRecoveryJob,
+                                  &BME280::BME280::startSoftResetJob};
+  for (StartRecovery start : starts) {
+    FakeBus bus;
+    setBoschSyntheticCalibration(bus);
+    setRawSample(bus, 415148, 519888, 30000);
+    BME280::BME280 dev;
+    TEST_ASSERT_TRUE(dev.begin(makeConfig(bus)).ok());
+    captureForcedSample(dev, bus);
+    TEST_ASSERT_TRUE(dev.measurementReady());
+    TEST_ASSERT_TRUE(dev.sampleFreshness() == SampleFreshness::FRESH);
+    const uint32_t calls = totalBusCalls(bus);
+    TEST_ASSERT_TRUE((dev.*start)().inProgress());
+    TEST_ASSERT_FALSE(dev.measurementReady());
+    TEST_ASSERT_TRUE(dev.lastMeasurementStatus().ok());
+    TEST_ASSERT_TRUE(dev.cancelJob(CancelReason::OWNER_REQUEST).is(Err::CANCELLED));
+    TEST_ASSERT_TRUE(pollWithBudget(dev, bus, 0).state == JobState::CANCELLED);
+    TEST_ASSERT_EQUAL_UINT32(calls, totalBusCalls(bus));
+    TEST_ASSERT_TRUE(dev.lastMeasurementStatus().ok());
+    TEST_ASSERT_FALSE(dev.measurementReady());
+    TEST_ASSERT_TRUE(dev.sampleFreshness() == SampleFreshness::FRESH);
+
+    // With no pending capture, preserve a prior error at admission. A later
+    // cancellation after the sleep write still reports uncertain device state.
+    bus.readErrorRemaining = 1;
+    bus.readError = TransportResult::Error(TransportErr::TIMEOUT, -37);
+    TEST_ASSERT_TRUE(dev.requestMeasurement().is(Err::I2C_TIMEOUT));
+    TEST_ASSERT_TRUE((dev.*start)().inProgress());
+    TEST_ASSERT_TRUE(dev.lastMeasurementStatus().is(Err::I2C_TIMEOUT));
+    TEST_ASSERT_EQUAL_INT32(-37, dev.lastMeasurementStatus().detail);
+    pollUntilPhase(dev, bus, JobPhase::APPLY_WAIT_AFTER_SLEEP);
+    TEST_ASSERT_TRUE(dev.cancelJob(CancelReason::OWNER_REQUEST).is(Err::CANCELLED));
+    TEST_ASSERT_TRUE(pollWithBudget(dev, bus, 0).state == JobState::CANCELLED);
+    TEST_ASSERT_TRUE(dev.lastMeasurementStatus().is(Err::RESYNC_REQUIRED));
+  }
+}
+
 void test_apply_jobs_cancel_pending_sync_measurement_before_generation_change() {
   for (uint8_t typedSettings = 0; typedSettings < 2; ++typedSettings) {
     FakeBus bus;
@@ -2593,13 +3477,14 @@ void test_apply_jobs_cancel_pending_sync_measurement_before_generation_change() 
     TEST_ASSERT_EQUAL_UINT32(callsBeforeStart, totalBusCalls(bus));
     TEST_ASSERT_TRUE(dev.getSettings(snapshot).ok());
     TEST_ASSERT_FALSE(snapshot.measurementRequested);
-    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(Err::RESYNC_REQUIRED),
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(Err::CANCELLED),
                             static_cast<uint8_t>(
                                 snapshot.lastMeasurementStatus.code));
 
     const JobPollResult result = pollUntilTerminal(dev, bus, 1);
     TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(JobState::DONE),
                             static_cast<uint8_t>(result.state));
+    assertCaptureCancelled(dev);
     TEST_ASSERT_EQUAL_UINT32(generationBefore + 1u,
                              dev.configGeneration());
     const uint32_t callsBeforeTick = totalBusCalls(bus);
@@ -2649,7 +3534,7 @@ void test_setter_dirty_transition_immediately_clears_pending_measurement() {
   TEST_ASSERT_TRUE(dev.getSettings(snapshot).ok());
   TEST_ASSERT_FALSE(snapshot.measurementRequested);
   TEST_ASSERT_FALSE(snapshot.measurementReady);
-  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(Err::RESYNC_REQUIRED),
+  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(Err::CANCELLED),
                           static_cast<uint8_t>(
                               snapshot.lastMeasurementStatus.code));
   TEST_ASSERT_EQUAL_UINT8(
@@ -7649,6 +8534,24 @@ int main() {
   RUN_TEST(test_apply_settings_cancel_and_failure_before_write_restore_prior_state);
   RUN_TEST(test_apply_settings_cancel_after_each_exposed_write_keeps_desired_dirty);
   RUN_TEST(test_apply_settings_failure_at_each_write_keeps_desired_dirty);
+  RUN_TEST(test_resync_job_replaces_pending_capture);
+  RUN_TEST(test_recovery_alias_replaces_pending_capture);
+  RUN_TEST(test_soft_reset_job_replaces_pending_capture);
+  RUN_TEST(test_apply_config_job_replaces_pending_capture);
+  RUN_TEST(test_apply_settings_job_replaces_pending_capture);
+  RUN_TEST(test_init_job_replaces_pending_capture);
+  RUN_TEST(test_setters_and_recover_replace_pending_capture);
+  RUN_TEST(test_reset_attempt_replaces_pending_capture);
+  RUN_TEST(test_reinitialization_replaces_pending_capture);
+  RUN_TEST(test_first_transfer_nack_preserves_pending_capture);
+  RUN_TEST(test_rejected_jobs_preserve_pending_capture);
+  RUN_TEST(test_uncertain_device_cancels_pending_capture);
+  RUN_TEST(test_refused_measurement_starts_replace_cancellation);
+  RUN_TEST(test_end_preserves_one_fault_for_pending_capture);
+  RUN_TEST(test_late_owner_sees_cancellation_until_the_next_capture);
+  RUN_TEST(test_cancelled_forced_job_status_survives_teardown);
+  RUN_TEST(test_without_pending_capture_apply_setter_and_rebind_keep_prior_behavior);
+  RUN_TEST(test_resync_and_reset_without_pending_capture_preserve_sample_status);
   RUN_TEST(test_apply_jobs_cancel_pending_sync_measurement_before_generation_change);
   RUN_TEST(test_setter_dirty_transition_immediately_clears_pending_measurement);
   RUN_TEST(test_init_job_success_clears_existing_dirty_state);

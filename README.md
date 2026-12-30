@@ -346,6 +346,24 @@ a failed capture records the original error. A second request while one is
 pending can record `BUSY` without cancelling the first. Use
 `SettingsSnapshot::measurementRequested` to check for pending work.
 
+If the driver drops a pending request, it reports `CANCELLED` (detail 0).
+Every accepted staged job cancels the request. So do `end()`,
+`invalidateDeviceState()` and diagnostic writes that may reach a control,
+configuration or reset register. A setter or `recover()` cancels it on
+success or if failure leaves the device state uncertain.
+
+A refused call or a failure without effect leaves the request pending.
+A `softReset()` attempt cancels it even if the write fails. Once admitted,
+`begin()` and `startInitJob()` cancel it even with an invalid configuration.
+
+Only a new call to `requestMeasurement()` or `startForcedMeasurementJob()`
+can replace `CANCELLED`. This also applies if you cancel a forced job.
+Check the return value. `BUSY` leaves `CANCELLED` unchanged while a job runs
+or its cancellation result is unread. Finish the job and read its result
+before retrying. If the call returns `RESYNC_REQUIRED`, complete
+`startResyncJob()` with `pollJob()` or call `recover()`. Both reload
+calibration. Retry only after success.
+
 ### Sample lifetime
 
 `getMeasurement()` consumes an unread sample once. The raw, fixed-point and

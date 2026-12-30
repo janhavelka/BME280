@@ -1206,14 +1206,7 @@ Status BME280::startResyncJob() {
   Status st = _startJob(JobKind::RESYNC, JobPhase::RESYNC_READ_CHIP_ID);
   if (st.inProgress()) {
     _configSyncState = ConfigSyncState::UPDATE_IN_PROGRESS;
-    _measurementRequested = false;
-    _measurementReady = false;
-    _measurementStartMs = 0;
-    _measurementDeadlineMs = 0;
-    _measurementStatusPolls = 0;
-    if (_conversionState == ConversionState::IN_PROGRESS) {
-      _conversionState = ConversionState::UNKNOWN_AFTER_TRIGGER_ERROR;
-    }
+    _cancelMeasurementTrackingForStateChange(_lastMeasurementStatus);
   }
   return st;
 }
@@ -1234,14 +1227,7 @@ Status BME280::startSoftResetJob() {
   Status st = _startJob(JobKind::SOFT_RESET, JobPhase::SOFT_RESET_WRITE);
   if (st.inProgress()) {
     _configSyncState = ConfigSyncState::UPDATE_IN_PROGRESS;
-    _measurementRequested = false;
-    _measurementReady = false;
-    _measurementStartMs = 0;
-    _measurementDeadlineMs = 0;
-    _measurementStatusPolls = 0;
-    if (_conversionState == ConversionState::IN_PROGRESS) {
-      _conversionState = ConversionState::UNKNOWN_AFTER_TRIGGER_ERROR;
-    }
+    _cancelMeasurementTrackingForStateChange(_lastMeasurementStatus);
   }
   return st;
 }
@@ -3070,11 +3056,14 @@ void BME280::_advanceConfigGeneration() {
   }
 }
 
-void BME280::_cancelMeasurementTrackingForStateChange() {
+void BME280::_cancelMeasurementTrackingForStateChange(
+    const Status& statusWithoutRequest) {
   if (_conversionState == ConversionState::IN_PROGRESS) {
     _conversionState = ConversionState::UNKNOWN_AFTER_TRIGGER_ERROR;
   }
-  _finishMeasurementRequest(Status::Error(Err::RESYNC_REQUIRED));
+  // Starting resync or soft reset preserves the status if no request is pending.
+  _finishMeasurementRequest(_measurementRequested
+      ? Status::Error(Err::CANCELLED) : statusWithoutRequest);
 }
 
 uint32_t BME280::_measurementReadinessIntervalMs() const {
@@ -3091,16 +3080,20 @@ void BME280::_startMeasurementTracking(uint32_t startMs) {
 }
 
 void BME280::_finishMeasurementRequest(const Status& status) {
+  if (_measurementRequested || !_lastMeasurementStatus.is(Err::CANCELLED)) {
+    _lastMeasurementStatus = status;
+  }
   _measurementRequested = false;
   _measurementReady = false;
   _measurementStartMs = 0;
   _measurementDeadlineMs = 0;
   _measurementStatusPolls = 0;
-  _lastMeasurementStatus = status;
 }
 
 void BME280::_invalidateSampleCache() {
-  _finishMeasurementRequest(Status::Ok());
+  // At end(), an active forced job can also own the request flag.
+  _finishMeasurementRequest(_measurementRequested && !_jobActive()
+      ? Status::Error(Err::CANCELLED) : Status::Ok());
   _hasSample = false;
   _sampleTimestampMs = 0;
   _sampleConfigGeneration = 0;

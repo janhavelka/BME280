@@ -26,6 +26,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A dropped request could leave `lastMeasurementStatus()` at `IN_PROGRESS`
+  indefinitely, report `OK` without a sample or show `RESYNC_REQUIRED` after
+  a successful apply. It now ends with `CANCELLED` (detail 0). For requests
+  dropped by an apply job or uncertain device state, this replaces
+  `RESYNC_REQUIRED`. If resync is needed, the next admitted measurement
+  start on an initialized driver still returns `RESYNC_REQUIRED`.
+  `CANCELLED` persists through `recover()`, `end()` and `begin()`. This also
+  applies when the owner cancels a forced job.
 - Normal-mode requests now capture a coherent sample after the freshness
   wait even when the next conversion is already running.
 - Staged forced measurements now start the conversion wait on the first
